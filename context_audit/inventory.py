@@ -151,7 +151,7 @@ def _read(root: Path, rel: Path, max_bytes: int) -> tuple[bytes, str]:
 def _json(data: bytes) -> object:
     try:
         return json.loads(data.decode("utf-8", errors="replace"))
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nesting deeper than the decoder allows
         return None
 
 
