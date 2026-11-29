@@ -52,13 +52,20 @@ class _Collector:
         self.leaves = 0
         self.visited = 0  # JSON nodes walked, across every text of the result
         # Second readings of a list result's blocks, appended after all its blocks.
-        # Block text has priority: it fills the budget alone, extras what remains.
+        # Readings beyond a list result's block text, appended after all its blocks:
+        # second readings of a block, then the other members of blocks and objects.
+        # Block text has priority: it fills the budget alone, these what remains. They
+        # take sources of their own (`.mN`), so block text keeps its `.jN` sources.
+        self.second: list[Field] = []
         self.extra: list[Field] = []
-        self.to_extra = False
+        self.mode = ""  # "", "second" or "member": where `add` puts a field
+        self.mleaves = 0
         self.run2: tuple[str, int, int] | None = None  # second readings' (source, b, blk)
 
     def full(self) -> bool:
-        used = len(self.fields) + (len(self.extra) if self.to_extra else 0)
+        used = len(self.fields)
+        if self.mode:
+            used += len(self.second) + len(self.extra)
         if used >= self.budget.max_fields:
             self.reason = self.reason or "field-budget"
             return True
@@ -66,7 +73,7 @@ class _Collector:
 
     def add(self, source_id: str, locator: str, text: str, block: int) -> None:
         if not self.full():
-            target = self.extra if self.to_extra else self.fields
+            target = {"": self.fields, "second": self.second, "member": self.extra}[self.mode]
             target.append(Field(source_id, self.surface, locator, text, block))
 
     def text(self, locator: str, text: str, block: int, json_prefix: str, source: str = "") -> None:
@@ -95,6 +102,9 @@ class _Collector:
             return None
 
     def _new_source(self) -> str:
+        if self.mode:
+            self.mleaves += 1
+            return f"{self.source_id}.m{self.mleaves}"
         self.leaves += 1
         return f"{self.source_id}.j{self.leaves}"
 
@@ -217,7 +227,9 @@ def _content(c: _Collector, blocks: list) -> None:
             else:
                 stack.append((iter(enumerate(block)), here, depth + 1))
             continue
-        if depth > 1 and isinstance(block, (str, dict)) and _is_block_or_str(block):
+        if depth > 1 and not (isinstance(block, dict) and not _is_block(block)):
+            # A nested entry costs node budget (an untyped object is charged by its
+            # walk); past the cap it is left out, but top-level blocks are still read.
             c.visited += 1
             if c.visited > node_cap:
                 c.reason = c.reason or "field-budget"
@@ -231,27 +243,26 @@ def _content(c: _Collector, blocks: list) -> None:
             if _block(c, block, here, n, depth):
                 n += 1
             inner = block.get("content")
-            if not _is_block(block) and isinstance(inner, list):
-                # An object's content list is read like the blocks it wraps.
+            if not _is_block(block) and isinstance(inner, list) and inner:
+                # An object's content list is read like the blocks it wraps; the list
+                # sits two containers below this one (the object, then the list).
                 c.visited += 1
                 if c.visited > node_cap:
                     c.reason = c.reason or "field-budget"
-                elif depth >= c.budget.max_depth:
+                elif depth + 1 >= c.budget.max_depth:
                     c.reason = c.reason or "depth"
                 else:
-                    stack.append((iter(enumerate(inner)), f"{here}.content", depth + 1))
+                    stack.append((iter(enumerate(inner)), f"{here}.content", depth + 2))
     # Second readings come after all blocks, so they never sit between two sibling text
     # blocks and break the directive context carried from one to the next. Block text
     # has priority for the field budget.
+    later = c.second + c.extra
     room = max(c.budget.max_fields - len(c.fields), 0)
-    if len(c.extra) > room:
+    if len(later) > room:
         c.reason = c.reason or "field-budget"
-    c.fields.extend(c.extra[:room])
+    c.fields.extend(later[:room])
+    c.second.clear()
     c.extra.clear()
-
-
-def _is_block_or_str(block: object) -> bool:
-    return isinstance(block, str) or (isinstance(block, dict) and _is_block(block))
 
 
 def _block(c: _Collector, block: dict, here: str, b: int, depth: int) -> bool:
@@ -270,16 +281,19 @@ def _block(c: _Collector, block: dict, here: str, b: int, depth: int) -> bool:
         readings.append((f"{here}.text", text))
         left_out[id(block)].add("text")
     if isinstance(resource, dict):
-        left_out[id(resource)] = set(_NOT_TEXT)
+        # MCP resource metadata is left out only of a content block's resource.
+        gone = left_out[id(resource)] = set(_NOT_TEXT if typed else ())
         if isinstance(inner, str):
             readings.append((f"{here}.resource.text", inner))
-            left_out[id(resource)].add("text")
+            gone.add("text")
+        if not any(k not in gone for k in resource):
+            left_out[id(block)].add("resource")  # nothing left in it to read
     if not typed and isinstance(block.get("content"), list):
         left_out[id(block)].add("content")  # read like blocks by the caller
     primary = next((r for r in readings if r[1]), readings[0] if readings else None)
     if primary is not None:
         c.text(primary[0], primary[1], b, primary[0])
-    c.to_extra = True
+    c.mode = "second"
     try:
         for r in readings:
             if r is not primary and r[1]:
@@ -292,10 +306,11 @@ def _block(c: _Collector, block: dict, here: str, b: int, depth: int) -> bool:
                 c.text(r[0], r[1], blk, r[0], source=sid)
         # The other members are walked like a dict response, so wrapping or an
         # unexpected shape cannot turn their string values into a silent skip.
+        c.mode = "member"
         skip = {k: frozenset(v) for k, v in left_out.items()}
         c._walk(block, here, b, depth + 1, count=True, skip=skip, free_root=typed)
     finally:
-        c.to_extra = False
+        c.mode = ""
     return typed or primary is not None
 
 
