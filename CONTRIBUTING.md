@@ -61,6 +61,19 @@ CONTEXT_AUDIT_HOME=runs/receipts uv run python -m probe --receipts
 uv run python -m evaluation.gates --receipts runs/receipts/receipts.json
 ```
 
+### Gate record (required to publish)
+
+CI cannot make the live probe run, so it does not rerun the gates. Instead, the publish job runs `uv run python -m evaluation.gate_record verify`, which needs a committed `evaluation/gate-record.json` that passed and was taken on exactly the files being published.
+The record binds to a digest of the tracked files under `context_audit/`, `hooks/`, `bin/`, `skills/`, `evaluation/`, `probe/`, and `.claude-plugin/`, plus `pyproject.toml` and `uv.lock`, so any change there needs a fresh record (docs-only changes do not).
+After the change is otherwise final, run the gates with `--record` and commit the record with it:
+
+```sh
+uv run python -m evaluation.gates --receipts runs/receipts/receipts.json --record
+git add evaluation/gate-record.json
+```
+
+A missing, stale, or failing record stops the publish; the change still lands on `dev`.
+
 ## Layout
 
 | Path | What it holds |

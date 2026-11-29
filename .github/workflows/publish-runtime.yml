@@ -37,6 +37,11 @@ jobs:
         env:
           PYTEST_ADDOPTS: --tb=no -rfs -m 'not perf'
         run: prek run --all-files
+      # Some gates need a live probe run CI cannot make, so CI does not rerun them: it
+      # checks the committed record (`python -m evaluation.gates --record`) passed and was
+      # taken on exactly these files. No record, a stale one, or a failing one: no publish.
+      - name: Verify the committed evaluation-gate record
+        run: uv run python -m evaluation.gate_record verify
 
   publish:
     needs: checks

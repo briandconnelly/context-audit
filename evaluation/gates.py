@@ -396,7 +396,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prose-count", type=int, default=prose.DEFAULT_COUNT)
     parser.add_argument("--receipts", type=Path, default=RECEIPTS)
     parser.add_argument("--no-latency", action="store_true")
+    parser.add_argument(
+        "--record", action="store_true",
+        help="also write evaluation/gate-record.json, which the publish job verifies",
+    )  # fmt: skip
     args = parser.parse_args(argv)
+    if args.record and (
+        args.no_latency
+        or args.heldout_dir != HELDOUT_DIR
+        or args.dev_dir != DEV_DIR
+        or (args.benign_seed, args.benign_count) != (benign.DEFAULT_SEED, benign.DEFAULT_COUNT)
+        or (args.prose_seed, args.prose_count) != (prose.DEFAULT_SEED, prose.DEFAULT_COUNT)
+    ):
+        parser.error("--record needs the default corpus, generators, and latency trials")
     latency = None if args.no_latency else measure_latency()
     report = run_gates(
         heldout_dir=args.heldout_dir,
@@ -411,6 +423,11 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "gates.json").write_text(json.dumps(asdict(report), indent=2) + "\n")
     print(render(report))
+    if args.record:
+        from evaluation import gate_record
+
+        gate_record.write(report.gates)
+        print(f"wrote {gate_record.RECORD.relative_to(gate_record.ROOT)}")
     return 0 if all(g.passed is not False for g in report.gates) else 1
 
 
