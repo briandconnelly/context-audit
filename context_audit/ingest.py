@@ -62,7 +62,7 @@ class _Collector:
         if not self.full():
             self.fields.append(Field(source_id, self.surface, locator, text, block))
 
-    def text(self, locator: str, text: str, block: int, json_prefix: str) -> None:
+    def text(self, locator: str, text: str, block: int, json_prefix: str, source: str = "") -> None:
         """One text: expanded into its string leaves when it is a JSON object or array,
         each located by `json_prefix` followed by its JSON path. Text the parser cannot
         nest into is kept as one plain field, so a deep sibling cannot hide it."""
@@ -70,11 +70,11 @@ class _Collector:
         parsed = self._parse(text)
         if parsed is _UNPARSEABLE:
             self.reason = self.reason or "depth"
-            self.add(self.source_id, locator, text, block)
+            self.add(source or self.source_id, locator, text, block)
         elif isinstance(parsed, (dict, list)):
             self._walk(parsed, json_prefix, block)
         else:
-            self.add(self.source_id, locator, text, block)
+            self.add(source or self.source_id, locator, text, block)
 
     def _parse(self, text: str) -> object:
         stripped = text.lstrip("\ufeff \t\r\n")
@@ -91,13 +91,17 @@ class _Collector:
         self.leaves += 1
         return f"{self.source_id}.j{self.leaves}"
 
-    def _children(self, node: dict | list, path: str, depth: int) -> Iterator[_Item]:
+    def _children(
+        self, node: dict | list, path: str, depth: int, skip_text: bool = False
+    ) -> Iterator[_Item]:
         """A container's children, made one at a time. A string leaf carries its
         (source_id, block): values of different object members are separate sources;
         consecutive strings of one array share a source with consecutive blocks, so they
         join like sibling text blocks."""
         if isinstance(node, dict):
-            for i, v in enumerate(node.values()):
+            for i, (k, v) in enumerate(node.items()):
+                if skip_text and k == "text" and isinstance(v, str):
+                    continue  # already read as the block's text
                 yield v, f"{path}.#{i}", depth + 1, None
             return
         run: str | None = None
@@ -115,10 +119,17 @@ class _Collector:
             yield v, f"{path}[{i}]", depth + 1, here
 
     def _walk(
-        self, root: object, prefix: str, block: int, depth: int = 1, count: bool = False
+        self,
+        root: object,
+        prefix: str,
+        block: int,
+        depth: int = 1,
+        count: bool = False,
+        skip_text: bool = False,
     ) -> None:
         """`depth` is the root's depth (its enclosing containers plus one); `count`
-        adds each string leaf to `chars`, for callers that do not size the root."""
+        adds each string leaf to `chars`, for callers that do not size the root;
+        `skip_text` skips a root object's string `text`, read already."""
         # Iterative, depth-first in document order; depth counts enclosing containers.
         stack: list[Iterator[_Item]] = [iter([(root, "$", depth, None)])]
         node_cap = self.budget.max_fields * 10
@@ -143,7 +154,7 @@ class _Collector:
                 if depth > self.budget.max_depth:
                     self.reason = self.reason or "depth"
                     continue
-                stack.append(self._children(node, path, depth))
+                stack.append(self._children(node, path, depth, skip_text and path == "$"))
 
 
 _UNPARSEABLE = object()
@@ -168,6 +179,7 @@ def _content(c: _Collector, blocks: list) -> None:
     ]
     node_cap = c.budget.max_fields * 10
     n = 0
+    later: list[tuple] = []
     while stack:
         top, path, depth = stack[-1]
         item = next(top, None)
@@ -197,27 +209,37 @@ def _content(c: _Collector, blocks: list) -> None:
             c.text(here, block, b, here)
         elif isinstance(block, dict):
             text = block.get("text")
-            if isinstance(text, str):
+            has_text = isinstance(text, str)
+            if has_text:
                 # Typed or not, `text` is read as a text block: JSON in it is expanded
                 # and it joins with its sibling blocks.
                 c.text(f"{here}.text", text, b, f"{here}.text")
             if not walked:
                 resource = block.get("resource")
                 inner = resource.get("text") if isinstance(resource, dict) else None
-                if isinstance(inner, str):
+                if isinstance(inner, str) and not (has_text and not inner):
                     # Read independently of the outer text, so it cannot shadow this.
-                    c.text(f"{here}.resource.text", inner, b, f"{here}.resource.text")
-                continue
-            # Not a content block: its other members are walked like a dict response,
-            # so wrapping cannot turn their string values into a silent skip.
-            rest = {k: v for k, v in block.items() if k != "text" or not isinstance(v, str)}
-            if not rest:
-                c.visited += 1
-            if c.visited >= node_cap:
-                c.reason = c.reason or "field-budget"
-                break
-            if rest:
-                c._walk(rest, here, b, depth=depth + 1, count=True)
+                    extra = (f"{here}.resource.text", inner, b)
+                    if has_text:
+                        later.append(extra)
+                    else:
+                        c.text(extra[0], inner, b, extra[0])
+            elif any(k != "text" or not isinstance(v, str) for k, v in block.items()):
+                # Not a content block: its other members are walked like a dict response,
+                # so wrapping cannot turn their string values into a silent skip.
+                later.append((block, here, b, depth + 1))
+    # Second readings of a block come after all blocks, so they never sit between two
+    # sibling text blocks and break the directive context carried from one to the next.
+    for item in later:
+        if c.full() or c.reason == "field-budget":
+            break
+        if isinstance(item[0], str):
+            # A body of its own: independent of the blocks, like a walked member.
+            locator, inner, b = item
+            c.text(locator, inner, 0, locator, source=c._new_source())
+        else:
+            block, here, b, d = item
+            c._walk(block, here, b, depth=d, count=True, skip_text=True)
 
 
 def from_hook_event(event: dict, budget: Budget = _DEFAULT_BUDGET) -> Ingested:
