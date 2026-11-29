@@ -2,7 +2,8 @@
 """Copy the plugin's runtime files into a clean directory.
 
 The release tree is what an install fetches from `main`: the Claude Code and Codex plugin
-manifests, the Codex marketplace entry, hooks,
+manifests, the Codex marketplace entry, the pi package manifest (`package.json`, which
+points pi at the extension and the skills) and the pi extension, hooks,
 launchers, the `context_audit` package and its packaging metadata (README tells users
 to `uv tool install` the plugin directory), the audit skill, and the user-facing docs.
 Tests, the evaluation corpus (held-out text above all), the probe, and research notes
@@ -26,12 +27,13 @@ FILES = [
     "LICENSE",
     "README.md",
     "docs/reference.md",
+    "package.json",
     "pyproject.toml",
     "uv.lock",
     ".github/dependabot.yml",
 ]
-# Plugin manifests and hook configs for every harness ship whole, so a new one added to
-# these directories ships without a builder change.
+# Plugin manifests, hook configs, and the pi extension ship whole, so a new file added
+# to these directories ships without a builder change.
 TREES = [
     ".claude-plugin",
     ".codex-plugin",
@@ -40,6 +42,7 @@ TREES = [
     "bin",
     "context_audit",
     "skills",
+    "extensions",
 ]
 
 

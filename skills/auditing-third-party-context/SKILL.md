@@ -19,6 +19,12 @@ description: Use when the owner asks to audit installed skills, plugins, or MCP 
    context-audit scan --codex --json
    ```
 
+   In pi:
+
+   ```sh
+   context-audit scan --pi --json
+   ```
+
 2. A report exists only when the command's standard output parses as one JSON object with exactly the keys `selftest`, `capability`, `observation`, `sources`, `findings`, `voided`, and `messages`, plus `second_opinion` when the owner has configured a decision model.
    Act on the exit status and the output as follows:
    - Exit status 0 or 1 with a valid report: present the report as the rules below say.
@@ -53,6 +59,12 @@ description: Use when the owner asks to audit installed skills, plugins, or MCP 
 
    ```sh
    context-audit show --codex FINDING_ID
+   ```
+
+   In pi, give the owner this command instead:
+
+   ```sh
+   context-audit show --pi FINDING_ID
    ```
 
    Tell the owner to run it from the directory where the audit ran.

@@ -57,6 +57,16 @@ def test_plugin_files_ship(tree: Path) -> None:
         assert [p for p in want if not (tree / p).is_file()] == []
 
 
+def test_pi_package_files_ship(tree: Path) -> None:
+    # `pi install` reads package.json from the tree and loads what its `pi` lists name.
+    manifest = json.loads((tree / "package.json").read_text(encoding="utf-8"))
+    assert manifest["pi"]["extensions"] == ["./extensions/context-audit.ts"]
+    assert manifest["pi"]["skills"] == ["./skills"]
+    for entry in manifest["pi"]["extensions"] + manifest["pi"]["skills"]:
+        rel = entry.removeprefix("./")
+        assert (tree / rel).exists(), rel
+
+
 def test_build_digest_matches_source(tree: Path) -> None:
     # A receipt taken on dev must describe the same runtime an install of main runs.
     assert build_digest(tree) == build_digest(REPO)

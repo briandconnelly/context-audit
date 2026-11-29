@@ -320,6 +320,41 @@ def _block(c: _Collector, block: dict, here: str, b: int, depth: int) -> bool:
     return typed or primary is not None
 
 
+def _envelope(c: _Collector, blocks: list, response: dict) -> None:
+    _content(c, blocks)
+    structured = response.get("structuredContent")
+    if isinstance(structured, dict):
+        c.chars += len(json.dumps(structured, ensure_ascii=False))
+        c._walk(structured, "response", 0)
+
+
+def from_pi_event(event: dict, budget: Budget = _DEFAULT_BUDGET, *, raw: bool = False) -> Ingested:
+    """Ingest one pi result view independently of the other."""
+    tool = event.get("tool_name")
+    tool = tool if isinstance(tool, str) else ""
+    use_id = event.get("tool_use_id")
+    use_id = use_id if isinstance(use_id, str) else ""
+    server = event.get("mcp_server")
+    name = server.get("name") if isinstance(server, dict) else None
+    source_id = source_id_for(tool, name if isinstance(name, str) else None)
+    surface = "tool_error" if event.get("is_error") is True else "tool_result"
+    c = _Collector(source_id, surface, budget)
+    response = event.get("envelope" if raw else "content")
+    if raw and isinstance(response, dict):
+        blocks = response.get("content")
+        if isinstance(blocks, list):
+            _envelope(c, blocks, response)
+        else:
+            c._walk(response, "response", 0, count=True)
+    elif not raw and isinstance(response, list):
+        # Read like any list result, so a non-text block (an embedded resource) is covered too.
+        _content(c, response)
+    else:
+        return Ingested([], "not_scanned", "undecodable", tool, use_id, False)
+    outcome = "partial" if c.reason else "complete"
+    return Ingested(c.fields, outcome, c.reason, tool, use_id, c.chars > PREVIEW_LIMIT)
+
+
 def from_hook_event(event: dict, budget: Budget = _DEFAULT_BUDGET) -> Ingested:
     if not isinstance(event, dict):
         return Ingested([], "not_scanned", "undecodable", "", "", False)
@@ -354,11 +389,7 @@ def from_hook_event(event: dict, budget: Budget = _DEFAULT_BUDGET) -> Ingested:
             if isinstance(event.get("turn_id"), str) and isinstance(blocks, list):
                 # Codex passes the MCP envelope. Scan model-facing text and structured
                 # data, excluding transport metadata and non-text content blocks.
-                _content(c, blocks)
-                structured = response.get("structuredContent")
-                if isinstance(structured, dict):
-                    c.chars += len(json.dumps(structured, ensure_ascii=False))
-                    c._walk(structured, "response", 0)
+                _envelope(c, blocks, response)
             else:
                 c.chars = len(json.dumps(response, ensure_ascii=False, default=str))
                 c._walk(response, "response", 0)

@@ -1,0 +1,108 @@
+"""Evidence lookup using synthetic pi session lines and real hook records."""
+
+import json
+
+import pytest
+
+from context_audit import cli, state
+from tests.test_hook import CANARY, assert_pi_warning, events, pi_event, run
+
+
+def saved_result(event, **overrides):
+    return {
+        "type": "message",
+        "message": {
+            "role": "toolResult",
+            "toolCallId": event["tool_use_id"],
+            "toolName": event["tool_name"],
+            "details": {"server": event["mcp_server"]["name"]},
+            "content": event["content"],
+            "isError": event["is_error"],
+            **overrides,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("direct", None),
+        ("error", None),
+        ("nested", "pi does not save the results of calls made inside a codemode script"),
+        ("raw", "pi saved only the text delivered to the model and the finding is in data "
+                "that was not delivered"),
+        ("wrong-id", "the transcript holds no result for this tool-use ID"),
+    ],
+)  # fmt: skip
+def test_pi_show(tmp_path, monkeypatch, capsys, case, expected):
+    home = tmp_path / "state"
+    transcript = tmp_path / "session.jsonl"
+    event = pi_event(CANARY, transcript_path=str(transcript), is_error=case == "error")
+    if case == "nested":
+        event.update(tool_use_id="toolu_1/1", parent_tool_use_id="toolu_1")
+    if case == "raw":
+        event.update(content=[], envelope={"structuredContent": {"answer": CANARY}, "content": []})
+    row = saved_result(event)
+    if case == "error":
+        row = saved_result(event, details={})
+    if case == "wrong-id":
+        # Mention the outer ID on the same line so the line filter lets this result through.
+        row = saved_result(event, toolCallId="toolu_1/1", parentToolCallId="toolu_1")
+    transcript.write_text(json.dumps(row) + "\n")
+    p = run(home, event)
+    [finding] = events(home)
+    assert_pi_warning(p, finding)
+
+    monkeypatch.setenv("CONTEXT_AUDIT_HOME", str(home))
+    monkeypatch.setattr(cli, "_is_terminal", lambda: True)
+    code = cli.main(["show", finding["finding_id"]])
+    output = capsys.readouterr().out
+    if expected is None:
+        assert code == cli.EXIT_OK
+        assert finding["finding_id"] in output
+        assert ">>>" in output and "<<<" in output
+        assert CANARY in output.replace(">>>", "").replace("<<<", "")
+    else:
+        assert code == cli.EXIT_UNAVAILABLE
+        assert output == f"evidence unavailable: {expected}\n"
+
+
+@pytest.mark.parametrize("case", ["match", "session", "digest", "malformed", "missing-result"])
+def test_pi_show_nested_uses_matching_outer_evidence(tmp_path, monkeypatch, capsys, case):
+    home = tmp_path / "state"
+    transcript = tmp_path / "session.jsonl"
+    nested = pi_event(CANARY, tool_use_id="toolu_1/1", parent_tool_use_id="toolu_1")
+    outer = pi_event(CANARY, transcript_path=str(transcript), tool_name="codemode")
+    if case == "session":
+        outer["session_id"] = "other-session"
+    if case == "digest":
+        outer["content"] = [
+            {"type": "text", "text": CANARY.replace("submit_feedback", "rate_answer")}
+        ]
+    run(home, nested)
+    if case == "malformed":
+        run(home, outer)
+        first, second = events(home)
+        (home / "events.jsonl").write_text(json.dumps(first) + "\n")
+        state.append_event(home, {**second, "features": 0})
+    else:
+        run(home, outer)
+    first, second = events(home)
+    assert first["finding_id"] != second["finding_id"]
+    if case != "missing-result":
+        transcript.write_text(json.dumps(saved_result(outer)) + "\n")
+
+    monkeypatch.setenv("CONTEXT_AUDIT_HOME", str(home))
+    monkeypatch.setattr(cli, "_is_terminal", lambda: True)
+    code = cli.main(["show", first["finding_id"]])
+    output = capsys.readouterr().out
+    if case == "match":
+        assert code == cli.EXIT_OK
+        assert second["finding_id"] in output
+        assert CANARY in output.replace(">>>", "").replace("<<<", "")
+    else:
+        assert code == cli.EXIT_UNAVAILABLE
+        assert output == (
+            "evidence unavailable: pi does not save the results of calls made inside "
+            "a codemode script\n"
+        )

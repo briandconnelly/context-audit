@@ -26,6 +26,7 @@ COUNTER_NAMES = (
     "fully_scanned",
     "partly_scanned",
     "not_scanned",
+    "nested_results",
 )
 EVENTS_CAP_BYTES = 5 * 1024 * 1024
 DIGEST_LEN = 16

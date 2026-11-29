@@ -1,0 +1,12 @@
+{
+  "name": "context-audit",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Audit third-party context that reaches a coding agent for unexpected directives.",
+  "license": "MIT",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions/context-audit.ts"],
+    "skills": ["./skills"]
+  }
+}
