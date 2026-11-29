@@ -13,6 +13,7 @@ from context_audit.state import (
     ensure_state,
     read_counters,
     read_events,
+    read_events_counted,
     span_digest,
     state_dir,
 )
@@ -88,6 +89,14 @@ def test_reader_skips_a_partial_line(tmp_path):
     with open(root / "events.jsonl", "a") as f:
         f.write('{"n": 2, "trunc')
     assert read_events(root) == [{"n": 1}]
+
+
+def test_counted_reader_reports_rejected_lines(tmp_path):
+    root = ensure_state(tmp_path / "s")
+    append_event(root, {"n": 1})
+    with open(root / "events.jsonl", "a") as f:
+        f.write('[1]\n\n{"n": 2, "trunc')
+    assert read_events_counted(root) == ([{"n": 1}], 2)
 
 
 def test_read_on_missing_files_is_empty(tmp_path):
