@@ -52,11 +52,14 @@ class _Collector:
         self.leaves = 0
         self.visited = 0  # JSON nodes walked, across every text of the result
         # Second readings of a list result's blocks, appended after all its blocks.
+        # Block text has priority: it fills the budget alone, extras what remains.
         self.extra: list[Field] = []
         self.to_extra = False
+        self.run2: tuple[str, int, int] | None = None  # second readings' (source, b, blk)
 
     def full(self) -> bool:
-        if len(self.fields) + len(self.extra) >= self.budget.max_fields:
+        used = len(self.fields) + (len(self.extra) if self.to_extra else 0)
+        if used >= self.budget.max_fields:
             self.reason = self.reason or "field-budget"
             return True
         return False
@@ -96,16 +99,17 @@ class _Collector:
         return f"{self.source_id}.j{self.leaves}"
 
     def _children(
-        self, node: dict | list, path: str, depth: int, skip: frozenset = frozenset()
+        self, node: dict | list, path: str, depth: int, skip: dict | None = None
     ) -> Iterator[_Item]:
         """A container's children, made one at a time. A string leaf carries its
         (source_id, block): values of different object members are separate sources;
         consecutive strings of one array share a source with consecutive blocks, so they
         join like sibling text blocks."""
         if isinstance(node, dict):
+            left_out = skip.get(id(node), ()) if skip else ()
             for i, (k, v) in enumerate(node.items()):
-                if skip and (id(node), k) in skip:
-                    continue  # read already, as the block's text
+                if k in left_out:
+                    continue  # read already, or not text (binary data, metadata)
                 yield v, f"{path}.#{i}", depth + 1, None
             return
         run: str | None = None
@@ -129,11 +133,13 @@ class _Collector:
         block: int,
         depth: int = 1,
         count: bool = False,
-        skip: frozenset = frozenset(),
+        skip: dict | None = None,
+        free_root: bool = False,
     ) -> None:
         """`depth` is the root's depth (its enclosing containers plus one); `count`
         adds each string leaf to `chars`, for callers that do not size the root;
-        `skip` holds (id(object), key) pairs of members read already."""
+        `skip` maps id(object) to the member keys left out of it; `free_root` does
+        not charge the root to the node budget."""
         # Iterative, depth-first in document order; depth counts enclosing containers.
         stack: list[Iterator[_Item]] = [iter([(root, "$", depth, None)])]
         node_cap = self.budget.max_fields * 10
@@ -143,7 +149,8 @@ class _Collector:
                 stack.pop()
                 continue
             node, path, depth, where = item
-            self.visited += 1
+            if not (free_root and path == "$"):
+                self.visited += 1
             if self.visited > node_cap:
                 self.reason = self.reason or "field-budget"
                 return
@@ -155,19 +162,25 @@ class _Collector:
                     self.chars += len(node)
                 self.add(sid, prefix + path, node, blk)
             elif isinstance(node, (dict, list)):
+                children = self._children(node, path, depth, skip)
                 if depth > self.budget.max_depth:
-                    self.reason = self.reason or "depth"
+                    # Over the limit only when something is left out (a content
+                    # block's members may all be binary data or metadata).
+                    if next(children, None) is not None:
+                        self.reason = self.reason or "depth"
                     continue
-                stack.append(self._children(node, path, depth, skip))
+                stack.append(children)
 
 
 _UNPARSEABLE = object()
 _DEFAULT_BUDGET = Budget()
 
 
-# MCP content block types, whose `text` and `resource.text` are read. Any other object
-# is walked whole.
+# MCP content block types. A block's `text`, else `resource.text`, is read as its text;
+# its other members are walked like any object, leaving out binary data and metadata.
 _BLOCK_TYPES = frozenset({"text", "image", "audio", "resource", "resource_link"})
+_NOT_TEXT = frozenset({"data", "blob", "mimeType", "uri", "size", "annotations", "_meta"})
+_BLOCK_NOT_TEXT = _NOT_TEXT | {"type"}
 
 
 def _is_block(block: dict) -> bool:
@@ -189,47 +202,80 @@ def _content(c: _Collector, blocks: list) -> None:
         if item is None:
             stack.pop()
             continue
-        if c.full() or c.reason == "field-budget":
+        if c.full():
             break
         i, block = item
-        walked = isinstance(block, dict) and not _is_block(block)
-        if (depth > 1 or isinstance(block, list)) and not walked:
-            # Only wrapping costs node budget; flat blocks are read as before, and a
-            # walked object is charged by `_walk` itself.
+        here = f"{path}[{i}]"
+        if isinstance(block, list):
+            # Wrapping costs node budget; past the cap (or the depth limit) a wrapped
+            # list is left out, but later blocks are still read.
             c.visited += 1
             if c.visited > node_cap:
                 c.reason = c.reason or "field-budget"
-                break
-        here = f"{path}[{i}]"
-        if isinstance(block, list):
-            if depth >= c.budget.max_depth:
+            elif depth >= c.budget.max_depth:
                 c.reason = c.reason or "depth"
             else:
                 stack.append((iter(enumerate(block)), here, depth + 1))
             continue
-        b, n = n, n + 1
+        if depth > 1 and isinstance(block, (str, dict)) and _is_block_or_str(block):
+            c.visited += 1
+            if c.visited > node_cap:
+                c.reason = c.reason or "field-budget"
+                continue
         if isinstance(block, str):
-            c.text(here, block, b, here)
+            c.text(here, block, n, here)
+            n += 1
         elif isinstance(block, dict):
-            _block(c, block, here, b, depth, walked)
+            # Only an entry that yields block text takes a block number, so an empty
+            # or untyped entry between two sibling blocks does not separate them.
+            if _block(c, block, here, n, depth):
+                n += 1
+            inner = block.get("content")
+            if not _is_block(block) and isinstance(inner, list):
+                # An object's content list is read like the blocks it wraps.
+                c.visited += 1
+                if c.visited > node_cap:
+                    c.reason = c.reason or "field-budget"
+                elif depth >= c.budget.max_depth:
+                    c.reason = c.reason or "depth"
+                else:
+                    stack.append((iter(enumerate(inner)), f"{here}.content", depth + 1))
     # Second readings come after all blocks, so they never sit between two sibling text
-    # blocks and break the directive context carried from one to the next.
-    c.fields.extend(c.extra)
+    # blocks and break the directive context carried from one to the next. Block text
+    # has priority for the field budget.
+    room = max(c.budget.max_fields - len(c.fields), 0)
+    if len(c.extra) > room:
+        c.reason = c.reason or "field-budget"
+    c.fields.extend(c.extra[:room])
     c.extra.clear()
 
 
-def _block(c: _Collector, block: dict, here: str, b: int, depth: int, walked: bool) -> None:
+def _is_block_or_str(block: object) -> bool:
+    return isinstance(block, str) or (isinstance(block, dict) and _is_block(block))
+
+
+def _block(c: _Collector, block: dict, here: str, b: int, depth: int) -> bool:
+    """Read one object entry; True when it yields block text or is a content block."""
     # Typed or not, the block's text is its nonempty `text`, else `resource.text`, else
     # an empty `text`: read in place, so JSON in it is expanded and it joins with its
-    # siblings. A second nonempty reading is kept as a body of its own.
+    # siblings. A second nonempty reading is kept apart, joined only with the second
+    # readings of consecutive blocks.
+    typed = _is_block(block)
     text = block.get("text")
     resource = block.get("resource")
     inner = resource.get("text") if isinstance(resource, dict) else None
+    left_out: dict[int, set[str]] = {id(block): set(_BLOCK_NOT_TEXT if typed else ())}
     readings = []
     if isinstance(text, str):
-        readings.append((f"{here}.text", text, (id(block), "text")))
-    if isinstance(inner, str) and isinstance(resource, dict):
-        readings.append((f"{here}.resource.text", inner, (id(resource), "text")))
+        readings.append((f"{here}.text", text))
+        left_out[id(block)].add("text")
+    if isinstance(resource, dict):
+        left_out[id(resource)] = set(_NOT_TEXT)
+        if isinstance(inner, str):
+            readings.append((f"{here}.resource.text", inner))
+            left_out[id(resource)].add("text")
+    if not typed and isinstance(block.get("content"), list):
+        left_out[id(block)].add("content")  # read like blocks by the caller
     primary = next((r for r in readings if r[1]), readings[0] if readings else None)
     if primary is not None:
         c.text(primary[0], primary[1], b, primary[0])
@@ -237,14 +283,20 @@ def _block(c: _Collector, block: dict, here: str, b: int, depth: int, walked: bo
     try:
         for r in readings:
             if r is not primary and r[1]:
-                c.text(r[0], r[1], 0, r[0], source=c._new_source())
-        if walked:
-            # Not a content block: its other members are walked like a dict response,
-            # so wrapping cannot turn their string values into a silent skip.
-            skip = frozenset(r[2] for r in readings)
-            c._walk(block, here, b, depth + 1, count=True, skip=skip)
+                run = c.run2
+                if run is not None and run[1] == b - 1:
+                    sid, blk = run[0], run[2] + 1
+                else:
+                    sid, blk = c._new_source(), 0
+                c.run2 = (sid, b, blk)
+                c.text(r[0], r[1], blk, r[0], source=sid)
+        # The other members are walked like a dict response, so wrapping or an
+        # unexpected shape cannot turn their string values into a silent skip.
+        skip = {k: frozenset(v) for k, v in left_out.items()}
+        c._walk(block, here, b, depth + 1, count=True, skip=skip, free_root=typed)
     finally:
         c.to_extra = False
+    return typed or primary is not None
 
 
 def from_hook_event(event: dict, budget: Budget = _DEFAULT_BUDGET) -> Ingested:
