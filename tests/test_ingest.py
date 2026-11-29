@@ -583,3 +583,10 @@ def test_fully_read_containers_are_not_partial_at_the_depth_limit():
     r = from_hook_event(post([block]), Budget(max_depth=1))
     assert ([f.text for f in r.fields], r.outcome) == (["s"], "complete")
     assert from_hook_event(post([{"content": []}]), Budget(max_depth=1)).outcome == "complete"
+
+
+def test_empty_list_at_the_depth_limit_is_complete():
+    # Copilot review of be2c0eb: like an empty `content` list, it leaves nothing out.
+    assert from_hook_event(post([[]]), Budget(max_depth=1)).outcome == "complete"
+    r = from_hook_event(post([["x"]]), Budget(max_depth=1))
+    assert (r.outcome, r.reason) == ("partial", "depth")

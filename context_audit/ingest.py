@@ -223,7 +223,8 @@ def _content(c: _Collector, blocks: list) -> None:
             if c.visited > node_cap:
                 c.reason = c.reason or "field-budget"
             elif depth >= c.budget.max_depth:
-                c.reason = c.reason or "depth"
+                if block:  # an empty list leaves nothing out
+                    c.reason = c.reason or "depth"
             else:
                 stack.append((iter(enumerate(block)), here, depth + 1))
             continue
