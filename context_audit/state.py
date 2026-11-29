@@ -181,21 +181,33 @@ def bump(root: Path, **counts: int) -> None:
 
 def read_events(root: Path) -> list[dict]:
     """Return every whole JSON object line; skip lines that do not parse."""
+    return read_events_counted(root)[0]
+
+
+def read_events_counted(root: Path) -> tuple[list[dict], int]:
+    """Every whole JSON object line, and how many non-blank lines were rejected
+    (did not parse, or parsed to something other than an object)."""
     try:
         raw = _read_bytes(root / "events.jsonl")
     except FileNotFoundError:
-        return []
+        return [], 0
     except OSError as e:
         raise StateError(f"cannot read events in {root}: {e.strerror}") from e
     events = []
+    rejected = 0
     for line in raw.splitlines():
+        if not line.strip():
+            continue
         try:
             obj = json.loads(line)
         except (ValueError, RecursionError):
+            rejected += 1
             continue
         if isinstance(obj, dict):
             events.append(obj)
-    return events
+        else:
+            rejected += 1
+    return events, rejected
 
 
 def read_counters(root: Path) -> dict[str, int]:
