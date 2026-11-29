@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 
+from context_audit import inventory
 from context_audit.inventory import Roots, Source, default_roots, enumerate_sources, read_fields
 from context_audit.scan import scan_fields
 
@@ -216,6 +217,92 @@ def test_deeply_nested_json_is_malformed_not_fatal(tmp_path):
     sources = enumerate_sources(roots)
     assert {s.skipped for s in sources} == {"malformed", ""}
     assert [s.name for s in sources if not s.skipped] == ["ok"]
+
+
+def test_oversized_directory_is_skipped_as_too_many(tmp_path, monkeypatch):
+    monkeypatch.setattr(inventory, "MAX_DIR_ENTRIES", 3)
+    roots = make_roots(tmp_path)
+    for i in range(4):
+        write(roots.claude_dir / "skills" / f"s{i}" / "SKILL.md", "fine")
+    sources = enumerate_sources(roots)
+    assert [(s.kind, s.skipped) for s in sources if s.kind == "skill"] == [("skill", "too-many")]
+
+
+def test_directory_at_the_entry_cap_is_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(inventory, "MAX_DIR_ENTRIES", 3)
+    roots = make_roots(tmp_path)
+    for i in range(3):
+        write(roots.claude_dir / "skills" / f"s{i}" / "SKILL.md", "fine")
+    names = [s.name for s in enumerate_sources(roots) if s.kind == "skill" and not s.skipped]
+    assert names == ["s0", "s1", "s2"]
+
+
+def test_unlistable_directory_is_recorded_not_dropped(tmp_path, monkeypatch):
+    roots = make_roots(tmp_path)
+    write(roots.claude_dir / "skills" / "ok" / "SKILL.md", "fine")
+
+    def fail(_fd):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(inventory.os, "scandir", fail)
+    skills = [s for s in enumerate_sources(roots) if s.kind == "skill"]
+    assert [s.skipped for s in skills] == ["not-regular"]
+
+
+class _Listing:
+    """os.scandir stand-in: yields the real entries, then `extra` more copies, counting
+    how many are consumed; raises OSError after `fail_after` entries when set."""
+
+    def __init__(self, real, extra=0, fail_after=None):
+        self.entries = list(real) * (1 + extra)
+        self.fail_after = fail_after
+        self.consumed = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        for e in self.entries:
+            if self.fail_after is not None and self.consumed >= self.fail_after:
+                raise OSError(5, "I/O error")
+            self.consumed += 1
+            yield e
+
+
+def test_entry_cap_bounds_how_much_is_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(inventory, "MAX_DIR_ENTRIES", 3)
+    roots = make_roots(tmp_path)
+    for i in range(4):
+        write(roots.claude_dir / "skills" / f"s{i}" / "SKILL.md", "fine")
+    real_scandir, listings = inventory.os.scandir, []
+
+    def counting(fd):
+        with real_scandir(fd) as it:
+            listing = _Listing(it, extra=1000)
+        listings.append(listing)
+        return listing
+
+    monkeypatch.setattr(inventory.os, "scandir", counting)
+    enumerate_sources(roots)
+    assert listings and max(x.consumed for x in listings) == 4  # cap + 1
+
+
+def test_listing_that_fails_partway_is_recorded(tmp_path, monkeypatch):
+    roots = make_roots(tmp_path)
+    for i in range(3):
+        write(roots.claude_dir / "skills" / f"s{i}" / "SKILL.md", "fine")
+    real_scandir = inventory.os.scandir
+
+    def failing(fd):
+        with real_scandir(fd) as it:
+            return _Listing(it, fail_after=1)
+
+    monkeypatch.setattr(inventory.os, "scandir", failing)
+    skills = [s for s in enumerate_sources(roots) if s.kind == "skill"]
+    assert [s.skipped for s in skills] == ["not-regular"]
 
 
 def test_non_utf8_file_is_still_read(tmp_path):

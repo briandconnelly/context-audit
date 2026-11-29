@@ -96,6 +96,7 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
 
 - **On disk**, by `scan`: skills (`skills/*/SKILL.md`) in your Claude Code directory, its plugins, and the project's `.claude/`; commands and agents (the top-level `.md` files of `commands/` and `agents/`) in the same three places; and prompt hooks in plugins' `hooks/hooks.json`.
   A symlinked skill directory is scanned when its target stays inside the same root; one that leaves it is skipped, and `scan --json` counts skipped sources by reason.
+  A directory with more than 10,000 entries (counted before any are filtered) is skipped whole as `too-many`, and one that cannot be listed is skipped as `not-regular`; neither drops out of the counts silently.
   An installed plugin's root `CLAUDE.md` and `AGENTS.md` are scanned too, as skills.
   Plugins are found through Claude Code's `installed_plugins.json`, so a plugin loaded only for one session with `--plugin-dir` is not inventoried.
   Other plugin files and MCP server definitions are counted but not scanned; MCP servers are not started, so their tool descriptions are not scanned.
