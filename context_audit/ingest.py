@@ -63,9 +63,14 @@ class _Collector:
         self.run2: tuple[str, int, int] | None = None  # second readings' (source, b, blk)
 
     def full(self) -> bool:
+        # Second readings outrank members: they ignore buffered members, which the
+        # final merge trims first, so a block's members cannot crowd out a later one's
+        # second reading (#8). Members count everything buffered.
         used = len(self.fields)
         if self.mode:
-            used += len(self.second) + len(self.extra)
+            used += len(self.second)
+        if self.mode == "member":
+            used += len(self.extra)
         if used >= self.budget.max_fields:
             self.reason = self.reason or "field-budget"
             return True
