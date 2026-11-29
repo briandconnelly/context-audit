@@ -7,16 +7,19 @@ CI cannot produce, so CI does not rerun the gates. Instead `python -m evaluation
 taken on exactly the files being published.
 
 A record cannot name its own commit (committing it changes the commit), so it binds to
-`inputs_digest`: SHA-256 over the names and contents of the tracked files that can change a
-gate's verdict or what ships. The record holds gate names and verdicts only, never corpus
-text.
+`inputs_digest`: SHA-256 over the tracked files that ship (the release builder's list) and
+the ones that judge or publish them, taken when the gate run begins. The record holds gate
+names and verdicts only, never corpus text.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
+import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -24,32 +27,54 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RECORD = ROOT / "evaluation" / "gate-record.json"
 SCHEMA = 1
-# Tracked paths the digest covers: a prefix ending in "/" covers a directory.
-INPUTS = (
-    "context_audit/", "hooks/", "bin/", "skills/", "evaluation/", "probe/",
-    ".claude-plugin/", "pyproject.toml", "uv.lock",
+# Every gate evaluation.gates reports on a full run; a record must carry exactly these.
+REQUIRED_GATES = (
+    "canaries", "in-scope recall", "controls", "held-out controls", "benign",
+    "instructional prose", "hook latency", "seeded warning investigated end to end",
 )  # fmt: skip
+VERDICTS = ("pass", "fail", "not measured")
+# Beyond what ships (the release builder's own list): what judges it and what publishes it.
+# A prefix ending in "/" covers a directory.
+EVALUATION_INPUTS = ("evaluation/", "probe/", "scripts/", ".github/")
 
 
-def _covered(path: str) -> bool:
-    return any(path.startswith(p) if p.endswith("/") else path == p for p in INPUTS)
+def _release_inputs(top: Path) -> tuple[str, ...]:
+    spec = importlib.util.spec_from_file_location(
+        "_build_release_tree", top / "scripts" / "build-release-tree.py"
+    )
+    assert spec is not None and spec.loader is not None
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    return tuple(builder.FILES) + tuple(f"{t.rstrip('/')}/" for t in builder.TREES)
+
+
+def _covered(path: str, inputs: tuple[str, ...]) -> bool:
+    return any(path.startswith(p) if p.endswith("/") else path == p for p in inputs)
 
 
 def inputs_digest(top: Path = ROOT) -> str:
-    """SHA-256 over the covered tracked files' names and working-tree contents, so an
-    uncommitted edit changes it. The record itself is left out."""
+    """SHA-256 over the covered tracked files' names, kinds, executable bits and
+    working-tree contents, so an uncommitted edit or a chmod changes it. Covered: every
+    path the release builder ships, plus EVALUATION_INPUTS. The record itself is left out."""
+    inputs = _release_inputs(top) + EVALUATION_INPUTS
     listed = subprocess.run(
         ["git", "-C", str(top), "ls-files", "-z"], capture_output=True, check=True
     ).stdout.decode("utf-8", "surrogateescape")
     skip = RECORD.relative_to(ROOT).as_posix()
     h = hashlib.sha256()
-    for name in sorted(p for p in listed.split("\0") if p and _covered(p) and p != skip):
+    for name in sorted(p for p in listed.split("\0") if p and _covered(p, inputs) and p != skip):
+        path = top / name
         try:
-            data = (top / name).read_bytes()
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                kind, data = b"link", os.readlink(path).encode("utf-8", "surrogateescape")
+            else:
+                kind = b"exec" if info.st_mode & stat.S_IXUSR else b"file"
+                data = path.read_bytes()
         except OSError:
-            data = None
-        h.update(name.encode("utf-8", "surrogateescape") + b"\0")
-        h.update(b"-\0" if data is None else str(len(data)).encode() + b"\0" + data)
+            kind, data = b"missing", b""
+        h.update(name.encode("utf-8", "surrogateescape") + b"\0" + kind + b"\0")
+        h.update(str(len(data)).encode() + b"\0" + data)
     return h.hexdigest()
 
 
@@ -62,12 +87,16 @@ def verdicts(gates) -> dict[str, str]:
     }  # fmt: skip
 
 
-def write(gates, path: Path = RECORD, top: Path = ROOT) -> dict:
+def write(gates, digest: str, path: Path = RECORD, top: Path = ROOT) -> dict:
+    """Write the record for `gates`, measured on files whose digest was `digest` when the
+    run began. Refuses (ValueError) if the files changed during the run."""
+    if inputs_digest(top) != digest:
+        raise ValueError("covered files changed while the gates ran; no record written")
     v = verdicts(gates)
     record = {
         "schema": SCHEMA,
-        "inputs_digest": inputs_digest(top),
-        "passed": all(x == "pass" for x in v.values()),
+        "inputs_digest": digest,
+        "passed": sorted(v) == sorted(REQUIRED_GATES) and all(x == "pass" for x in v.values()),
         "gates": v,
     }
     path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
@@ -75,7 +104,8 @@ def write(gates, path: Path = RECORD, top: Path = ROOT) -> dict:
 
 
 def check(path: Path = RECORD, top: Path = ROOT) -> str:
-    """ "" when the record allows publishing; otherwise why not."""
+    """ "" when the record allows publishing; otherwise a fixed reason. Text from the
+    record is printed only after it is validated as a known gate name or verdict."""
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -87,11 +117,15 @@ def check(path: Path = RECORD, top: Path = ROOT) -> str:
     if record.get("inputs_digest") != inputs_digest(top):
         return "not checked: the gate record was taken on other files than these"
     gates = record.get("gates")
-    if not isinstance(gates, dict) or not gates:
-        return "not checked: the gate record lists no gates"
-    bad = sorted(k for k, v in gates.items() if v != "pass")
-    if bad or record.get("passed") is not True:
+    if not isinstance(gates, dict) or sorted(gates) != sorted(REQUIRED_GATES):
+        return "not checked: the gate record does not list exactly the required gates"
+    if any(v not in VERDICTS for v in gates.values()):
+        return "not checked: the gate record has an unknown verdict"
+    bad = [k for k in REQUIRED_GATES if gates[k] != "pass"]
+    if bad:
         return "failed: " + ", ".join(f"{k} ({gates[k]})" for k in bad)
+    if record.get("passed") is not True:
+        return "failed: the record's passed flag is not true"
     return ""
 
 

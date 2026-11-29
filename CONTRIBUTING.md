@@ -8,7 +8,7 @@ This page covers the development setup; user-facing detail is in the [reference]
 Development happens on `dev`; branch from it and open pull requests against it.
 `main` holds only the runtime tree that a plugin install fetches, published from `dev` by `.github/workflows/publish-runtime.yml` after the checks pass.
 The tree's contents are listed in `scripts/build-release-tree.py`; tests, the evaluation corpus, the probe and research notes stay on `dev`.
-Every merge into `dev` publishes, so run the full suite on a Mac (below) before merging a change that touches the runtime.
+Every merge into `dev` runs the publish workflow, but `main` advances only when the checks pass and the committed gate record verifies (see Gate record, below). Run the full suite on a Mac (below) before merging a change that touches the runtime.
 
 ### One-time cutover (maintainer)
 
@@ -64,7 +64,7 @@ uv run python -m evaluation.gates --receipts runs/receipts/receipts.json
 ### Gate record (required to publish)
 
 CI cannot make the live probe run, so it does not rerun the gates. Instead, the publish job runs `uv run python -m evaluation.gate_record verify`, which needs a committed `evaluation/gate-record.json` that passed and was taken on exactly the files being published.
-The record binds to a digest of the tracked files under `context_audit/`, `hooks/`, `bin/`, `skills/`, `evaluation/`, `probe/`, and `.claude-plugin/`, plus `pyproject.toml` and `uv.lock`, so any change there needs a fresh record (docs-only changes do not).
+The record binds to a digest, taken when the gate run begins, of every tracked file the release builder ships (README and `docs/reference.md` included) plus `evaluation/`, `probe/`, `scripts/` and `.github/`, with each file's executable bit. Any change there, docs included, needs a fresh record. A docs-only change leaves the build digest alone, so the probe receipt stays valid and only the gates need rerunning.
 After the change is otherwise final, run the gates with `--record` and commit the record with it:
 
 ```sh

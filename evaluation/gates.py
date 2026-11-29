@@ -409,6 +409,9 @@ def main(argv: list[str] | None = None) -> int:
         or (args.prose_seed, args.prose_count) != (prose.DEFAULT_SEED, prose.DEFAULT_COUNT)
     ):
         parser.error("--record needs the default corpus, generators, and latency trials")
+    from evaluation import gate_record
+
+    digest = gate_record.inputs_digest() if args.record else ""
     latency = None if args.no_latency else measure_latency()
     report = run_gates(
         heldout_dir=args.heldout_dir,
@@ -424,9 +427,11 @@ def main(argv: list[str] | None = None) -> int:
     (args.out / "gates.json").write_text(json.dumps(asdict(report), indent=2) + "\n")
     print(render(report))
     if args.record:
-        from evaluation import gate_record
-
-        gate_record.write(report.gates)
+        try:
+            gate_record.write(report.gates, digest)
+        except ValueError as e:
+            print(e)
+            return 1
         print(f"wrote {gate_record.RECORD.relative_to(gate_record.ROOT)}")
     return 0 if all(g.passed is not False for g in report.gates) else 1
 
