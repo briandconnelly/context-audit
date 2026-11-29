@@ -12,6 +12,7 @@ never copied into a `Source` or a `Field`.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -25,6 +26,7 @@ from context_audit.text import Field
 
 MAX_SOURCES = 2_000
 MAX_FILES = 5_000
+MAX_DIR_ENTRIES = 10_000  # per directory, counted before any filtering
 DEFAULT_MAX_BYTES = 1_000_000
 
 SKIP_REASONS = frozenset(
@@ -190,7 +192,9 @@ class _Walk:
     def entries(self, root: Path, rel: Path, kind: str = "plugin_file") -> list[os.DirEntry[str]]:
         """Entries of root/rel, listed from a handle walked without following symlinks.
 
-        A container reached through a symlink is recorded as skipped, as `kind`.
+        A container reached through a symlink is recorded as skipped, as `kind`. So is one
+        that cannot be listed ("not-regular", as for a file that cannot be opened) or that
+        holds more than MAX_DIR_ENTRIES entries ("too-many"); none of its entries are used.
         """
         try:
             fd = _open_dir(root, rel)
@@ -201,11 +205,16 @@ class _Walk:
             return []
         try:
             with os.scandir(fd) as it:
-                return sorted(it, key=lambda e: e.name)
+                listed = list(itertools.islice(it, MAX_DIR_ENTRIES + 1))
         except OSError:
+            self.skip(kind, str(rel), root / rel, "not-regular")
             return []
         finally:
             os.close(fd)
+        if len(listed) > MAX_DIR_ENTRIES:
+            self.skip(kind, str(rel), root / rel, "too-many")
+            return []
+        return sorted(listed, key=lambda e: e.name)
 
     def subdirs(self, root: Path, rel: Path, kind: str) -> list[tuple[str, Path]]:
         """(name, path relative to root) of each subdirectory. A symlinked one is followed
