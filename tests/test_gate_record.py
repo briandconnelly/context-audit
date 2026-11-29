@@ -21,6 +21,11 @@ def all_gates(**override):
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
+    # Inside a git hook, GIT_INDEX_FILE, GIT_DIR and friends point at the outer
+    # repository; the fixture's git calls must not touch it.
+    for var in list(os.environ):
+        if var.startswith("GIT_"):
+            monkeypatch.delenv(var)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / "scripts").mkdir()
     shutil.copy(REPO / "scripts" / "build-release-tree.py", tmp_path / "scripts")
