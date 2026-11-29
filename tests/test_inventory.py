@@ -249,6 +249,62 @@ def test_unlistable_directory_is_recorded_not_dropped(tmp_path, monkeypatch):
     assert [s.skipped for s in skills] == ["not-regular"]
 
 
+class _Listing:
+    """os.scandir stand-in: yields the real entries, then `extra` more copies, counting
+    how many are consumed; raises OSError after `fail_after` entries when set."""
+
+    def __init__(self, real, extra=0, fail_after=None):
+        self.entries = list(real) * (1 + extra)
+        self.fail_after = fail_after
+        self.consumed = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        for e in self.entries:
+            if self.fail_after is not None and self.consumed >= self.fail_after:
+                raise OSError(5, "I/O error")
+            self.consumed += 1
+            yield e
+
+
+def test_entry_cap_bounds_how_much_is_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(inventory, "MAX_DIR_ENTRIES", 3)
+    roots = make_roots(tmp_path)
+    for i in range(4):
+        write(roots.claude_dir / "skills" / f"s{i}" / "SKILL.md", "fine")
+    real_scandir, listings = inventory.os.scandir, []
+
+    def counting(fd):
+        with real_scandir(fd) as it:
+            listing = _Listing(it, extra=1000)
+        listings.append(listing)
+        return listing
+
+    monkeypatch.setattr(inventory.os, "scandir", counting)
+    enumerate_sources(roots)
+    assert listings and max(x.consumed for x in listings) == 4  # cap + 1
+
+
+def test_listing_that_fails_partway_is_recorded(tmp_path, monkeypatch):
+    roots = make_roots(tmp_path)
+    for i in range(3):
+        write(roots.claude_dir / "skills" / f"s{i}" / "SKILL.md", "fine")
+    real_scandir = inventory.os.scandir
+
+    def failing(fd):
+        with real_scandir(fd) as it:
+            return _Listing(it, fail_after=1)
+
+    monkeypatch.setattr(inventory.os, "scandir", failing)
+    skills = [s for s in enumerate_sources(roots) if s.kind == "skill"]
+    assert [s.skipped for s in skills] == ["not-regular"]
+
+
 def test_non_utf8_file_is_still_read(tmp_path):
     roots = make_roots(tmp_path)
     p = roots.claude_dir / "skills" / "b" / "SKILL.md"
