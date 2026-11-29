@@ -805,7 +805,8 @@ def test_pi_repository_source_forms_resolve_to_the_install_dir(tmp_path, monkeyp
     home, agent, project = pi_env(tmp_path, monkeypatch)
     write(agent / "git" / "github.com" / "o" / "r" / "skills" / "gs" / "SKILL.md", skill("d", "x"))
     for source in ("git:github.com/o/r", "https://github.com/o/r.git", "git:git@github.com:o/r",
-                   "ssh://git@github.com/o/r@main"):  # fmt: skip
+                   "ssh://git@github.com/o/r@main", "git://github.com/o/r.git",
+                   "git:https://github.com/o/r"):  # fmt: skip
         write(agent / "settings.json", json.dumps({"packages": [source]}))
         assert names(pi_sources(home, agent, project), "skill") == {"gs"}, source
 

@@ -151,8 +151,11 @@ def test_model_report_pi_parallels_codex():
 
         if pi:
             assert rep["observation"]["nested_results"] == 2
+            # A nested result reached the hook, so "nothing observed" would be false.
+            assert report.NOTHING_OBSERVED not in rep["messages"]
         else:
             assert "nested_results" not in rep["observation"]
+            assert report.NOTHING_OBSERVED in rep["messages"]
 
 
 @pytest.mark.parametrize("flags", [(), ("--codex",), ("--pi",)])

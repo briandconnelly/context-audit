@@ -751,7 +751,8 @@ def _pi_git(source: str) -> tuple[str, str] | None:
     accepts (git:host/path[@ref], git:git@host:path, https://, ssh://, git://), or None
     when it is not a git source. hosted-git-info's other shorthands are not mirrored."""
     text = source.strip()
-    prefixed = text.startswith("git:")
+    # "git:" wraps a source; "git://host/path" is itself a URL and keeps its scheme.
+    prefixed = text.startswith("git:") and not text.startswith("git://")
     url = text[4:].strip() if prefixed else text
     if not prefixed and not re.match(r"(?i)^(https?|ssh|git)://", url):
         return None

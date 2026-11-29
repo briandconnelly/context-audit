@@ -255,7 +255,9 @@ def model_report(
     messages.append(PI_CAPABILITY if pi else CODEX_CAPABILITY if codex else CAPABILITY_SCOPE)
     if not codex and not pi and not claude_version_known:
         messages.append(VERSION_UNKNOWN)
-    if obs["calls_requested"] == 0 and obs["results_delivered"] == 0:
+    # nested_results is present for pi only: a nested result is an observation too.
+    seen_any = obs["calls_requested"] or obs["results_delivered"] or obs.get("nested_results")
+    if not seen_any:
         messages.append(NOTHING_OBSERVED)
     if counts["partly_scanned"] or counts["unreadable"]:
         messages.append(NOT_FULLY_SCANNED)
