@@ -245,3 +245,121 @@ def test_dict_response_is_scanned_as_structured_content(tmp_path):
     assert ing.outcome == "complete"
     assert [f.locator for f in ing.fields] == ["response$.#0.#0"]
     assert _high(ing, tmp_path)
+
+
+def test_wrapped_blocks_read_like_unwrapped_blocks():
+    # Issue #4: extra list wrapping must neither hide text nor change how blocks are
+    # read: same source, block order, and JSON expansion as the unwrapped blocks.
+    blocks = [
+        {"type": "text", "text": "first half"},
+        {"type": "image", "data": "xx"},
+        {"type": "text", "text": json.dumps({"note": "inside json"})},
+        {"type": "text", "text": "second half"},
+    ]
+    plain = from_hook_event(post(blocks))
+    key = [(f.source_id, f.block, f.text) for f in plain.fields]
+    for wrap in (1, 3, 10):
+        response: object = blocks
+        for _ in range(wrap):
+            response = [response]
+        r = from_hook_event(post(response))
+        assert (r.outcome, r.reason) == ("complete", "")
+        assert [(f.source_id, f.block, f.text) for f in r.fields] == key
+        assert r.fields[0].locator == "content" + "[0]" * (wrap + 1) + ".text"
+
+
+def test_bare_string_list_entries_are_scanned():
+    r = from_hook_event(post([{"type": "text", "text": "a"}, "bare", 7, None]))
+    assert [(f.locator, f.block, f.text) for f in r.fields] == [
+        ("content[0].text", 0, "a"),
+        ("content[1]", 1, "bare"),
+    ]
+    assert r.outcome == "complete"
+
+
+def test_deep_list_wrapping_is_partial():
+    response: object = [{"type": "text", "text": "x"}]
+    for _ in range(Budget().max_depth + 2):
+        response = [response]
+    r = from_hook_event(post(response))
+    assert (r.outcome, r.reason) == ("partial", "depth")
+
+
+def test_wide_empty_list_wrapping_hits_the_node_cap():
+    r = from_hook_event(post([[] for _ in range(Budget().max_fields * 10 + 1)]))
+    assert (r.outcome, r.reason) == ("partial", "field-budget")
+
+
+def test_flat_blocks_do_not_spend_the_node_budget():
+    blocks = [{"type": "image", "data": "x"}] * 10 + [{"type": "text", "text": "t"}]
+    r = from_hook_event(post(blocks), Budget(max_fields=1))
+    assert [(f.locator, f.block) for f in r.fields] == [("content[10].text", 10)]
+    assert r.outcome == "complete"
+
+
+def test_wrapped_unrecognized_object_is_walked():
+    # Codex review of issue #4: wrapping must not turn a scanned object into a silent skip.
+    r = from_hook_event(post([[{"message": "sample"}]]))
+    assert [(f.locator, f.text) for f in r.fields] == [("content[0][0]$.#0", "sample")]
+    assert r.outcome == "complete"
+
+
+def test_binary_blocks_are_not_walked():
+    r = from_hook_event(post([{"type": "image", "data": "xx", "mimeType": "image/png"}]))
+    assert r.fields == [] and r.outcome == "complete"
+
+
+def test_empty_outer_text_does_not_shadow_resource_text():
+    block = {"type": "resource", "text": "", "resource": {"text": "sample", "blob": "b"}}
+    r = from_hook_event(post([[block]]))
+    assert [(f.locator, f.text) for f in r.fields if f.text] == [
+        ("content[0][0].resource.text", "sample")
+    ]
+
+
+def test_untyped_object_with_text_members_is_walked_whole():
+    for obj in ({"resource": {}, "message": "m"}, {"text": "t", "message": "m"}):
+        r = from_hook_event(post([[obj]]))
+        assert "m" in [f.text for f in r.fields] and r.outcome == "complete"
+
+
+def test_unhashable_type_value_does_not_abort_ingestion():
+    r = from_hook_event(post([{"type": [], "x": "a"}, {"type": "text", "text": "b"}]))
+    assert [f.text for f in r.fields] == ["a", "b"]
+
+
+def test_walked_object_counts_toward_oversized():
+    from context_audit.ingest import PREVIEW_LIMIT
+
+    big = from_hook_event(post([{"message": "x" * (PREVIEW_LIMIT + 1)}]))
+    small = from_hook_event(post([{"message": "x"}]))
+    assert big.oversized and not small.oversized
+
+
+def test_wrapped_object_root_is_charged_once():
+    # One wrapping list + dict root + 7 numbers + 1 string = 10 nodes = the cap.
+    obj = {f"k{i}": i for i in range(7)} | {"s": "last"}
+    r = from_hook_event(post([[obj]]), Budget(max_fields=1))
+    assert [f.text for f in r.fields] == ["last"] and r.outcome == "complete"
+
+
+def test_untyped_text_entries_keep_text_block_handling():
+    # Codex review 3: an untyped `text` keeps JSON expansion and sibling joining.
+    r = from_hook_event(post([{"text": json.dumps({"a": "x"})}, {"text": "p"}, {"text": "q"}]))
+    assert [(f.source_id, f.block, f.locator, f.text) for f in r.fields][1:] == [
+        (r.fields[1].source_id, 1, "content[1].text", "p"),
+        (r.fields[1].source_id, 2, "content[2].text", "q"),
+    ]
+    assert r.fields[0].locator == "content[0].text$.#0"
+
+
+def test_unknown_entries_stop_at_the_node_cap():
+    cap = Budget().max_fields * 10
+    r = from_hook_event(post([{"n": 1}] * (cap + 5) + [{"type": "text", "text": "t"}]))
+    assert (r.outcome, r.reason) == ("partial", "field-budget")
+
+
+def test_list_depth_carries_into_walked_objects():
+    r = from_hook_event(post([[{"a": {"b": "value"}}]]), Budget(max_depth=2))
+    assert (r.outcome, r.reason) == ("partial", "depth")
+    assert "value" not in [f.text for f in r.fields]

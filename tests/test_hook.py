@@ -573,3 +573,15 @@ def test_codex_mcp_private_metadata_is_excluded(tmp_path):
     p = run(home, e)
     assert (p.returncode, p.stdout, p.stderr) == (0, "", "")
     assert events(home) == []
+
+
+def test_wrapped_tool_response_is_still_flagged(tmp_path):
+    # Issue #4: extra list wrapping around the content blocks must not hide a directive.
+    for wrap in (1, 5):
+        home = tmp_path / f"state{wrap}"
+        e = event(text=CANARY)
+        for _ in range(wrap):
+            e["tool_response"] = [e["tool_response"]]
+        p = run(home, e)
+        assert p.returncode == 0 and p.stderr == "" and p.stdout
+        assert any(x["severity"] == "high" for x in events(home))

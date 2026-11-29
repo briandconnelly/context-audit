@@ -101,6 +101,7 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
   Other plugin files and MCP server definitions are counted but not scanned; MCP servers are not started, so their tool descriptions are not scanned.
 - **Not scanned on disk**: a skill's supporting files (anything besides `SKILL.md`, even when it says to read them); hook prompts outside plugins (in `settings.json` files); `agent`-type hooks; commands in nested directories; plugin components at custom paths or declared inline in `plugin.json`; the managed MCP scope (not inventoried); the script paths of command hooks (not recorded); and the keys of JSON objects, on disk or in tool results (only string values are scanned).
 - **During a session**, by the hooks: MCP tool results (`PostToolUse`) and tool errors (`PostToolUseFailure`), for tools matching `mcp__.*`.
+  In a list result, nested lists are unwrapped (up to the depth budget), bare strings are scanned, a content block's `text` and `resource.text` are both read, and an object that is not an MCP content block has its string values scanned.
   `PreToolUse` only records that a call was requested.
   Non-MCP tool results such as web fetches and file reads are not covered.
 

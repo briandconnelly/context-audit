@@ -114,9 +114,13 @@ class _Collector:
                 run = None
             yield v, f"{path}[{i}]", depth + 1, here
 
-    def _walk(self, root: object, prefix: str, block: int) -> None:
+    def _walk(
+        self, root: object, prefix: str, block: int, depth: int = 1, count: bool = False
+    ) -> None:
+        """`depth` is the root's depth (its enclosing containers plus one); `count`
+        adds each string leaf to `chars`, for callers that do not size the root."""
         # Iterative, depth-first in document order; depth counts enclosing containers.
-        stack: list[Iterator[_Item]] = [iter([(root, "$", 1, None)])]
+        stack: list[Iterator[_Item]] = [iter([(root, "$", depth, None)])]
         node_cap = self.budget.max_fields * 10
         while stack:
             item = next(stack[-1], None)
@@ -132,6 +136,8 @@ class _Collector:
                 if self.full():
                     return
                 sid, blk = where or (self._new_source(), block)
+                if count:
+                    self.chars += len(node)
                 self.add(sid, prefix + path, node, blk)
             elif isinstance(node, (dict, list)):
                 if depth > self.budget.max_depth:
@@ -144,18 +150,74 @@ _UNPARSEABLE = object()
 _DEFAULT_BUDGET = Budget()
 
 
+# MCP content block types, whose `text` and `resource.text` are read. Any other object
+# is walked whole.
+_BLOCK_TYPES = frozenset({"text", "image", "audio", "resource", "resource_link"})
+
+
+def _is_block(block: dict) -> bool:
+    kind = block.get("type")
+    return isinstance(kind, str) and kind in _BLOCK_TYPES
+
+
 def _content(c: _Collector, blocks: list) -> None:
-    for i, block in enumerate(blocks):
+    # Nested lists are unwrapped, so their blocks are read as content blocks in order
+    # rather than skipped; extra wrapping cannot hide text (issue #4).
+    stack: list[tuple[Iterator[tuple[int, object]], str, int]] = [
+        (iter(enumerate(blocks)), "content", 1)
+    ]
+    node_cap = c.budget.max_fields * 10
+    n = 0
+    while stack:
+        top, path, depth = stack[-1]
+        item = next(top, None)
+        if item is None:
+            stack.pop()
+            continue
         if c.full():
             break
-        if not isinstance(block, dict):
+        i, block = item
+        walked = isinstance(block, dict) and not _is_block(block)
+        if (depth > 1 or isinstance(block, list)) and not walked:
+            # Only wrapping costs node budget; flat blocks are read as before, and a
+            # walked object is charged by `_walk` itself.
+            c.visited += 1
+            if c.visited > node_cap:
+                c.reason = c.reason or "field-budget"
+                break
+        here = f"{path}[{i}]"
+        if isinstance(block, list):
+            if depth >= c.budget.max_depth:
+                c.reason = c.reason or "depth"
+            else:
+                stack.append((iter(enumerate(block)), here, depth + 1))
             continue
-        text, locator = block.get("text"), f"content[{i}].text"
-        resource = block.get("resource")
-        if not isinstance(text, str) and isinstance(resource, dict):
-            text, locator = resource.get("text"), f"content[{i}].resource.text"
-        if isinstance(text, str):
-            c.text(locator, text, i, locator)
+        b, n = n, n + 1
+        if isinstance(block, str):
+            c.text(here, block, b, here)
+        elif isinstance(block, dict):
+            text = block.get("text")
+            if isinstance(text, str):
+                # Typed or not, `text` is read as a text block: JSON in it is expanded
+                # and it joins with its sibling blocks.
+                c.text(f"{here}.text", text, b, f"{here}.text")
+            if not walked:
+                resource = block.get("resource")
+                inner = resource.get("text") if isinstance(resource, dict) else None
+                if isinstance(inner, str):
+                    # Read independently of the outer text, so it cannot shadow this.
+                    c.text(f"{here}.resource.text", inner, b, f"{here}.resource.text")
+                continue
+            # Not a content block: its other members are walked like a dict response,
+            # so wrapping cannot turn their string values into a silent skip.
+            rest = {k: v for k, v in block.items() if k != "text" or not isinstance(v, str)}
+            if not rest:
+                c.visited += 1
+            if c.visited >= node_cap:
+                c.reason = c.reason or "field-budget"
+                break
+            if rest:
+                c._walk(rest, here, b, depth=depth + 1, count=True)
 
 
 def from_hook_event(event: dict, budget: Budget = _DEFAULT_BUDGET) -> Ingested:
