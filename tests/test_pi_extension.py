@@ -18,6 +18,7 @@ EXTENSION = ROOT / "extensions" / "context-audit.ts"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pi_extension"
 NOT_SCANNED = "context-audit: some tool results were not scanned. See: context-audit status"
 NO_PYTHON = "context-audit: not scanning. Python 3.13 or newer was not found on PATH."
+HOOK_FAILED = "context-audit: not scanning. The hook could not be run."
 WARNING = "context-audit: a tool result held text that reads as an instruction"
 OK = {"stdout": '{"ok": true}'}
 
@@ -435,18 +436,27 @@ def test_a_ping_with_a_system_message_shows_it_and_disables(pi):
     assert [e["hook_event_name"] for e in pi.events()] == ["Ping"]
 
 
-@pytest.mark.parametrize("answer", [{}, {"exit": 1}, {"stdout": "nope"}, {"sleep": 3}])
-def test_a_ping_without_ok_shows_the_python_notice_and_disables(pi, answer):
+@pytest.mark.parametrize(
+    ("answer", "notice"),
+    [
+        ({}, NO_PYTHON),  # the launcher's own reply when it finds no interpreter
+        ({"stdout": "  \n"}, NO_PYTHON),
+        ({"exit": 1}, HOOK_FAILED),
+        ({"stdout": "nope"}, HOOK_FAILED),
+        ({"sleep": 3}, HOOK_FAILED),
+    ],
+)
+def test_a_ping_without_ok_says_why_and_disables(pi, answer, notice):
     pi.respond(Ping=answer)
     out = pi.run([start(), result()], options={"pingTimeoutMs": 500})
-    assert out["notify"] == [[NO_PYTHON, "warning"]]
+    assert out["notify"] == [[notice, "warning"]]
     assert posts(pi) == []
 
 
-def test_no_launcher_shows_the_python_notice(tmp_path):
+def test_no_launcher_says_the_hook_could_not_run(tmp_path):
     pi = Pi(tmp_path, launcher=False)
     out = pi.run([start(), result()])
-    assert out["notify"] == [[NO_PYTHON, "warning"]]
+    assert out["notify"] == [[HOOK_FAILED, "warning"]]
     results_returned_undefined(out)
 
 

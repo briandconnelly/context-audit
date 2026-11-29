@@ -130,7 +130,7 @@ Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventor
   When a script passes flagged text on, the `codemode` result is flagged too, and the warning already shown for the call inside the script is not shown a second time.
   A warning is for the owner only: it appears on screen in the interactive terminal and on standard error in print and JSON modes, and nothing is sent to the model.
   A scan that has not finished within five seconds of the result arriving is abandoned so the result is not held up, as is one that arrives while 64 others are waiting; the first time this happens in a session the extension says that some tool results were not scanned.
-  If no Python 3.13 or newer is on `PATH`, the extension says so once and scans nothing in that session.
+  If no Python 3.13 or newer is on `PATH`, or the hook cannot be run at all, the extension says so once and scans nothing in that session.
 - pi capability entries are all `unverified`: pi support has no probe receipts yet.
 
 `scan` and `status` report coverage as three separate statements, never merged:

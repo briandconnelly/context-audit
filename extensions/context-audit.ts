@@ -32,6 +32,7 @@ const MAX_REMEMBERED = 256;
 const PREFIX = "context-audit: ";
 const NOT_SCANNED = "context-audit: some tool results were not scanned. See: context-audit status";
 const NO_PYTHON = "context-audit: not scanning. Python 3.13 or newer was not found on PATH.";
+const HOOK_FAILED = "context-audit: not scanning. The hook could not be run.";
 const COVERED = new Set([
   "codemode",
   "tool_search",
@@ -149,7 +150,8 @@ export function createExtension(options: Options) {
         if (live.size < MAX_CHILDREN) start(job);
         else if (queue.length < MAX_QUEUED) {
           job.expire = setTimeout(() => {
-            queue.splice(queue.indexOf(job), 1);
+            const at = queue.indexOf(job);
+            if (at !== -1) queue.splice(at, 1);
             resolve(null);
           }, timeoutMs);
           job.expire.unref();
@@ -279,16 +281,20 @@ export function createExtension(options: Options) {
         const mine = generation;
         scanning = "pending";
         missed = 0;
-        const reply = parseObject(
-          await run(JSON.stringify({ host: "pi", hook_event_name: "Ping" }), options.pingTimeoutMs),
+        const stdout = await run(
+          JSON.stringify({ host: "pi", hook_event_name: "Ping" }),
+          options.pingTimeoutMs,
         );
+        const reply = parseObject(stdout);
         if (mine !== generation) return;
         if (reply?.ok === true) {
           scanning = "on";
           return;
         }
         scanning = "off";
-        show(ctx, validMessage(reply?.systemMessage) ?? NO_PYTHON);
+        // The launcher exits 0 and prints nothing when it finds no interpreter to run.
+        const silent = stdout !== null && stdout.trim() === "";
+        show(ctx, validMessage(reply?.systemMessage) ?? (silent ? NO_PYTHON : HOOK_FAILED));
       } catch {
         // Fail open.
       }
