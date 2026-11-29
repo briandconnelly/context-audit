@@ -189,7 +189,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
             continue
         on_record.add(f.finding_id)
         state.append_event(root, _scan_record(f, s, results_by_source[s.source_id]))
-    events, malformed = split_records(state.read_events(root))
+    raw_events, rejected = state.read_events_counted(root)
+    events, malformed = split_records(raw_events)
+    malformed += rejected
     log = [e for e in events if e.get("event") in TOOL_SURFACES]
     rep = model_report(
         selftest=results,
@@ -272,7 +274,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     root = _open_state()
     results = run_selftest(root)
     sources = enumerate_sources(_roots(args))
-    events, malformed = split_records(state.read_events(root))
+    raw_events, rejected = state.read_events_counted(root)
+    events, malformed = split_records(raw_events)
+    malformed += rejected
     trimmed = root / "trimmed"
     rep = model_report(
         selftest=results,

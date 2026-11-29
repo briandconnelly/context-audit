@@ -389,6 +389,17 @@ def test_malformed_event_records_are_skipped_and_counted(env, capsys, bad):
     assert "Malformed event log records skipped: 1" in capsys.readouterr().out
 
 
+def test_unparseable_and_non_object_log_lines_are_counted(env, capsys):
+    state.ensure_state(env["home"])
+    with open(env["home"] / "events.jsonl", "a") as f:
+        f.write("{not json\nnull\n\n")
+    assert run(env, "scan", "--json") == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["observation"]["malformed_log_records"] == 2
+    assert run(env, "status") == 0
+    assert "Malformed event log records skipped: 2" in capsys.readouterr().out
+
+
 # --- R8: scan's exit code and status reflect logged high findings ---
 
 
