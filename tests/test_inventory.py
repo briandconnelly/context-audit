@@ -209,6 +209,15 @@ def test_malformed_json_is_skipped_not_fatal(tmp_path):
     assert [s.name for s in sources if not s.skipped] == ["ok"]
 
 
+def test_deeply_nested_json_is_malformed_not_fatal(tmp_path):
+    roots = make_roots(tmp_path)
+    write(roots.claude_json, "[" * 200_000)
+    write(roots.claude_dir / "skills" / "ok" / "SKILL.md", "fine")
+    sources = enumerate_sources(roots)
+    assert {s.skipped for s in sources} == {"malformed", ""}
+    assert [s.name for s in sources if not s.skipped] == ["ok"]
+
+
 def test_non_utf8_file_is_still_read(tmp_path):
     roots = make_roots(tmp_path)
     p = roots.claude_dir / "skills" / "b" / "SKILL.md"
