@@ -214,6 +214,21 @@ def test_embedded_resource_text_is_scanned(tmp_path):
     assert [f.locator for f in ing.fields] == ["content[0].resource.text$.#0"]  # R6
 
 
+def test_buffered_members_do_not_crowd_out_a_later_second_reading():
+    # #8: members of an earlier block are trimmed before a later block's second reading.
+    first = {"text": "a", "resource": {"text": "b"}} | {f"x{i}": "m" for i in range(5)}
+    blocks = [first, {"text": "c", "resource": {"text": "d"}}]
+    ing = from_hook_event(post(blocks), Budget(max_fields=5))
+    assert (ing.outcome, ing.reason) == ("partial", "field-budget")
+    locs = [f.locator for f in ing.fields]
+    assert locs[:4] == ["content[0].text", "content[1].text",
+                        "content[0].resource.text", "content[1].resource.text"]  # fmt: skip
+    assert len(locs) == 5
+    seconds = [f for f in ing.fields if f.locator.endswith("resource.text")]
+    assert seconds[0].source_id == seconds[1].source_id  # still joined across blocks
+    assert [f.block for f in seconds] == [0, 1]
+
+
 def test_wide_object_is_walked_lazily_and_stops_at_the_node_cap():
     # F3: no child list is built past the cap; the gap is recorded.
     body = json.dumps({f"k{i}": i for i in range(20_000)} | {"late": "x"})
