@@ -30,6 +30,7 @@ def repo(tmp_path, monkeypatch):
         ".codex-plugin/plugin.json": "{}\n",
         "evaluation/.keep": "",
         "NOTES.md": "not shipped\n",
+        ".gitignore": "__pycache__/\n",
     }.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text(text)
@@ -77,6 +78,20 @@ def test_unshipped_file_does_not_invalidate(repo):
     record(repo)
     (repo / "NOTES.md").write_text("changed\n")
     assert check(repo) == ""
+
+
+def test_loading_the_builder_writes_no_bytecode(repo):
+    (repo / ".gitignore").unlink()
+    gate_record.inputs_digest(repo)
+    assert not (repo / "scripts" / "__pycache__").exists()
+
+
+def test_symlink_is_bound_to_what_it_resolves_to(repo):
+    (repo / "README.md").symlink_to("NOTES.md")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    record(repo)
+    (repo / "NOTES.md").write_text("changed\n")  # uncovered itself, but README ships it
+    assert "other files" in check(repo)
 
 
 def test_executable_bit_is_bound(repo):

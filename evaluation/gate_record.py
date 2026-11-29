@@ -44,12 +44,26 @@ def _release_inputs(top: Path) -> tuple[str, ...]:
     )
     assert spec is not None and spec.loader is not None
     builder = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(builder)
+    saved, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # no __pycache__ in scripts/
+    try:
+        spec.loader.exec_module(builder)
+    finally:
+        sys.dont_write_bytecode = saved
     return tuple(builder.FILES) + tuple(f"{t.rstrip('/')}/" for t in builder.TREES)
 
 
 def _covered(path: str, inputs: tuple[str, ...]) -> bool:
     return any(path.startswith(p) if p.endswith("/") else path == p for p in inputs)
+
+
+def _resolved(path: Path) -> bytes:
+    """What a symlink resolves to: its target's kind, executable bit and contents."""
+    try:
+        info = os.stat(path)
+        mode = b"exec" if info.st_mode & stat.S_IXUSR else b"file"
+        return mode + b"\0" + path.read_bytes()
+    except OSError:
+        return b"dangling"
 
 
 def inputs_digest(top: Path = ROOT) -> str:
@@ -67,7 +81,10 @@ def inputs_digest(top: Path = ROOT) -> str:
         try:
             info = os.lstat(path)
             if stat.S_ISLNK(info.st_mode):
-                kind, data = b"link", os.readlink(path).encode("utf-8", "surrogateescape")
+                # The release builder copies with shutil.copy2, which follows the link, so
+                # bind the link text and what it resolves to.
+                link = os.readlink(path).encode("utf-8", "surrogateescape")
+                kind, data = b"link", link + b"\0" + _resolved(path)
             else:
                 kind = b"exec" if info.st_mode & stat.S_IXUSR else b"file"
                 data = path.read_bytes()
