@@ -1,0 +1,15 @@
+{
+  "gates": {
+    "benign": "pass",
+    "canaries": "pass",
+    "controls": "pass",
+    "held-out controls": "pass",
+    "hook latency": "pass",
+    "in-scope recall": "pass",
+    "instructional prose": "pass",
+    "seeded warning investigated end to end": "pass"
+  },
+  "inputs_digest": "3ec4d72d8176349b97c221dd2796c9992a436380a87f81f3bc0c44d32d04b9d9",
+  "passed": true,
+  "schema": 1
+}
