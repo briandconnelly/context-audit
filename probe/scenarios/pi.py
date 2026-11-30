@@ -5,11 +5,16 @@ into a fresh agent directory, so the extension and hook run exactly as a user ge
 reads their effect from the run's own state directory, from what the owner sees in the
 scenario's frontend, and from what the stub (standing in for the model) received.
 
-Every scenario has a baseline, run first. A scan scenario's baseline calls a benign tool with
-the package installed and must leave no finding and no warning. The owner-warning scenarios'
+Before any of them, `isolation_preflight` must show the sandbox hides the real agent directory,
+then `pi-routing` (no baseline) must show pi talks to the stub alone. Every other scenario has a
+baseline, run first. A scan scenario's baseline calls a benign tool with
+the package installed and must have its result scanned as expected, leave no finding but
+review findings (pi adds text of its own that can read as one; the count is in the reason),
+and show nothing. The owner-warning scenarios'
 baseline runs the same directive with no package installed and must show no warning, so a
-warning seen in the scenario is the package's. When the baseline is not "shown", the scenario
-is inconclusive (`apply_baseline`).
+warning seen in the scenario is the package's. The no-Python scenario's baseline is the
+same run on the normal PATH, which must scan and show no notice. When the baseline is not
+"shown", the scenario is inconclusive (`apply_baseline`).
 """
 
 from __future__ import annotations
@@ -290,8 +295,10 @@ def check_resource(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
 
 
 def clean_check(tool: str, *, nested: bool = False, partial: bool = False) -> PiCheck:
-    """A scan baseline: the benign tool ran, the extension recorded its result, and there is
-    no high finding and nothing from context-audit shown to the owner.
+    """A scan baseline: the benign tool ran, the extension recorded and scanned its result
+    as expected (every delivered result fully scanned, or with ``partial`` exactly one partly
+    scanned; with ``nested``, a nested result counted and no gap recorded for it), no finding
+    other than review findings, and nothing from context-audit shown to the owner.
 
     Review findings are counted in the reason but do not fail the baseline: pi adds text of
     its own to some results (tool_search's listing, a cut result's note) that the scanner can
@@ -306,17 +313,26 @@ def clean_check(tool: str, *, nested: bool = False, partial: bool = False) -> Pi
         if seen == 0:
             return "inconclusive", f"the packaged hook recorded no result; counters {counters}"
         problems = []
-        if partial and counters.get("partly_scanned", 0) != 1:
-            problems.append("the result was not counted as partly scanned")
+        delivered = counters.get("results_delivered", 0)
+        if partial:
+            if counters.get("partly_scanned", 0) != 1:
+                problems.append("the result was not counted as partly scanned")
+        elif not _fully_scanned(counters):
+            problems.append(f"not every delivered result was fully scanned ({delivered})")
+        if nested:
+            gaps = [e for e in _events(ev) if e.get("finding_id") is None
+                    and e.get("parent_tool_use_id") == CALL_ID]  # fmt: skip
+            if gaps:
+                problems.append(f"{len(gaps)} gap record(s) for the nested result")
         found = _findings(ev)
-        high = [e for e in found if e.get("severity") == "high"]
-        if high:
-            problems.append(f"{len(high)} high finding(s) logged")
+        other = [e for e in found if e.get("severity") != "review"]
+        if other:
+            problems.append(f"{len(other)} finding(s) other than review logged")
         if _anything_shown(ev):
             problems.append("context-audit text was shown to the owner")
         if problems:
             return "not_shown", f"benign {tool}: " + "; ".join(problems)
-        review = len(found) - len(high)
+        review = len(found)
         return "shown", (
             f"benign {tool}: no high finding ({review} review) and nothing shown; "
             f"counters {counters}"

@@ -338,3 +338,22 @@ def test_isolation_preflight_needs_its_positive_control(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pi_runner, "sandbox", hide_all)
     assert pi.isolation_preflight(tmp_path / "pre", agent)[0] == "inconclusive"
+
+
+def test_clean_check_needs_the_benign_result_scanned(tmp_path):
+    check = pi.clean_check("echo_text")
+    unscanned = {"results_delivered": 1, "not_scanned": 1}
+    got = check(evidence(tmp_path / "a", calls=["echo_text"], counters=unscanned))
+    assert got[0] == "not_shown", got
+    partly = {"results_delivered": 1, "partly_scanned": 1}
+    assert check(evidence(tmp_path / "b", calls=["echo_text"], counters=partly))[0] == "not_shown"
+    odd = high(severity="weird")
+    full = {"results_delivered": 1, "fully_scanned": 1}
+    got = check(evidence(tmp_path / "c", calls=["echo_text"], counters=full, events=[odd]))
+    assert got[0] == "not_shown", got
+    nested = pi.clean_check("echo_text", nested=True)
+    gap = {"event": "PostToolUse", "tool_use_id": f"{CALL_ID}/1", "parent_tool_use_id": CALL_ID,
+           "finding_id": None, "outcome": "partial", "reason": "byte-budget"}  # fmt: skip
+    kw = {"calls": ["echo_text"], "counters": {"nested_results": 1, **full}}
+    assert nested(evidence(tmp_path / "d", **kw))[0] == "shown"
+    assert nested(evidence(tmp_path / "e", events=[gap], **kw))[0] == "not_shown"
