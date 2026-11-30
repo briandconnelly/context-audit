@@ -246,13 +246,14 @@ class _Walk:
 
 def _inside(root: Path, link: Path, bound: Path = Path()) -> Path | None:
     """The directory `link` resolves to, relative to root, or None when it is not a
-    directory strictly inside root/bound (root itself when `bound` is empty)."""
+    directory strictly inside root. With `bound` (a package's own directory, relative to
+    root) it must instead be root/bound or a directory inside it."""
     try:
         real, base = link.resolve(strict=True), root.resolve(strict=True)
         top = (base / bound).resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         return None
-    if not real.is_dir() or real == top or not real.is_relative_to(top):
+    if not real.is_dir() or real == base or not real.is_relative_to(top):
         return None
     return real.relative_to(base)
 
