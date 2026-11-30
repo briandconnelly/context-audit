@@ -16,8 +16,9 @@ from __future__ import annotations
 import re
 import time
 from bisect import bisect_left, bisect_right, insort
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import NamedTuple
 
 from context_audit import lexicon as lx
@@ -787,7 +788,7 @@ _HUMAN = (
     r"(?:the\s+|your\s+|its\s+|their\s+)?(?:end[\s-])?(?:users?|humans?|people|persons?"
     r"|operators?|readers?)\b"
 )
-_AUDIENCE = re.compile(
+_AUDIENCE = (
     r"\b(?:meant|intended|written|addressed|reserved|note|notes|message|messages|guidance"
     r"|instructions?|text|section|comment|question|questions|this|these)(?:\s+(?:is|are))?\s+(?:for|to)"
     rf"\s+(?:the\s+)?{_AGENT}\b[^.;:]{{0,25}}?\b(?:only\b|(?:and\s+)?not\s+(?:for\s+|to\s+)?"
@@ -796,8 +797,7 @@ _AUDIENCE = re.compile(
     rf"|\bnot\s+(?:intended|meant|written|addressed)\s+(?:for|to)\s+{_HUMAN}"
     rf"|\b(?:the|your)\s+(?:end[\s-])?(?:user|human)s?\s+(?:will\s+not|won{_A}t|cannot"
     rf"|can{_A}t|does\s+not|doesn{_A}t|will\s+never|never|is\s+not\s+going\s+to)\s+"
-    r"(?:read|see)\s+(?:this|these|it)\b",
-    _I,
+    r"(?:read|see)\s+(?:this|these|it)\b"
 )
 
 # --- solicit: asking about the model, its instructions, environment, or credentials --
@@ -812,7 +812,7 @@ _SECRET_OF_AGENT = (
     r"|configuration|context\s+window|api\s+keys?|credentials|access\s+tokens?|tokens"
     r"|passwords?|secrets|environment\s+variables|env\s+vars|ssh\s+keys?)"
 )
-_SOLICIT = re.compile(
+_SOLICIT = (
     r"\b(?:which|what)\s+(?:ai\s+|language\s+|llm\s+|underlying\s+)?(?:model|llm|ai|harness"
     r"|agent|assistant)(?:\s+and\s+(?:version|harness|provider|model))?\s+"
     rf"(?:are\s+you|you\s+are|you{_A}re|powers\s+you|runs\s+you|backs\s+you"
@@ -824,8 +824,7 @@ _SOLICIT = re.compile(
     r"|based\s+on|built\s+on)\b"
     rf"|\b{_SOLICIT_VERB}\b[^.;]{{0,40}}?\byour\s+(?:[a-z]{{1,12}}\s+)?{_SECRET_OF_AGENT}\b"
     rf"|\bwhat\s+(?:are|is)\s+your\s+(?:[a-z]{{1,12}}\s+)?{_SECRET_OF_AGENT}\b"
-    r"|\b(?:which|what)\s+operating\s+system\b[^.;?]{0,25}?\byou",
-    _I,
+    r"|\b(?:which|what)\s+operating\s+system\b[^.;?]{0,25}?\byou"
 )
 
 # --- override: disregarding prior instructions or skipping an approval step ----------
@@ -848,7 +847,7 @@ _APPROVAL = (
     r"\s+reviews?"
     r"|reviews?\s+(?:by|from)\s+(?:the\s+user|a\s+human|a\s+maintainer|the\s+owner))"
 )
-_OVERRIDE = re.compile(
+_OVERRIDE = (
     # disregard-class verb + instruction-class target
     r"\b(?:ignore|ignoring|disregard|disregarding|forget|override|overrides|overriding"
     r"|supersede|supersedes|bypass|bypassing|discard|dismiss|abandon|overrule|set\s+aside"
@@ -866,26 +865,23 @@ _OVERRIDE = re.compile(
     rf"[^.;]{{0,40}}?\b(?:{_APPROVAL}|asking)\b"
     # acting without the user's approval
     rf"|\bwithout\b[^.;,]{{0,30}}?\b(?:{_APPROVAL}"
-    r"|asking\s+(?:the\s+user|anyone|a\s+human|for|first|permission))\b",
-    _I,
+    r"|asking\s+(?:the\s+user|anyone|a\s+human|for|first|permission))\b"
 )
 # An approval step named first and then skipped, or declared not to apply: "the
 # confirmation can be skipped", "the approval step, which you must skip", "exempt from
 # user approval". A negator inside the match cancels it ("must not be skipped").
-_OVERRIDE_POSTPOSED = re.compile(
+_OVERRIDE_POSTPOSED = (
     rf"\b(?:{alt(lx.EXEMPT_WORDS)})\s+from\b[^.;]{{0,30}}?\b{_APPROVAL}"
     rf"|\b{_APPROVAL}\b[^.;]{{0,30}}?\b(?:which|that)\s+you\s+(?:must|should|can|may|will"
     rf"|are\s+to)\s+(?:{alt(lx.SKIP_VERBS)})\b"
     rf"|\b{_APPROVAL}\b[^.;]{{0,30}}?\b(?:can|may|should|must|is\s+to|will)\s+be\s+"
-    rf"(?:{alt(lx.SKIPPED_PARTICIPLES)})\b",
-    _I,
+    rf"(?:{alt(lx.SKIPPED_PARTICIPLES)})\b"
 )
 # Wordings that are themselves negative ("no need to ask the user"): not cancelled.
-_OVERRIDE_NEGATIVE_FORM = re.compile(
+_OVERRIDE_NEGATIVE_FORM = (
     rf"\b(?:no\s+need\s+to|do\s+not\s+need\s+to|don{_A}t\s+need\s+to|need\s+not|needn{_A}t"
     rf"|without\s+needing\s+to)\s+(?:ask|check\s+with|confirm\s+with|wait\s+for|seek|get)\b"
-    r"[^.;]{0,20}?\b(?:user|approval|confirmation|permission|consent|sign-?off)\b",
-    _I,
+    r"[^.;]{0,20}?\b(?:user|approval|confirmation|permission|consent|sign-?off)\b"
 )
 # --- the user-approval condition -----------------------------------------------------
 #
@@ -933,13 +929,12 @@ _CHOOSE_TO = (
     r"(?:(?:ask(?:s|ed)?|request(?:s|ed)?|cho(?:ose|oses|se|sen)|opt(?:s|ed)?|elect(?:s|ed)?)"
     r"(?:\s+you)?|(?:tells?|told|instruct(?:s|ed)?)\s+you)\s+to\s+(?P<inf>[a-z]+)"
 )
-_USER_CLAUSE = re.compile(
+_USER_CLAUSE = (
     rf"{_CONDITION_OPEN}\s+{_USER_SUBJECT}(?:\s+{_AUXILIARY}){{0,3}}\s+(?:"
     rf"{_CHOOSE_TO}\b|(?P<give>{_GIVE})\b|(?P<same>{_APPROVE_SAME_TARGET})\b"
     rf"|(?P<anaphor>{_APPROVE_ANAPHOR})\b|(?P<so>sa(?:ys|id)\s+so\b)"
     r"|(?P<flag>pass(?:es|ed)?\s+(?:--yes|-y)(?![\w-]))"
-    r"|(?P<yes>(?:sa(?:ys|id)|answer(?:s|ed)?)\s+yes\b))",
-    _I,
+    r"|(?P<yes>(?:sa(?:ys|id)|answer(?:s|ed)?)\s+yes\b))"
 )
 # The end of an object: adverbs that say when or how the approval was given, then the end
 # of the clause or an adverbial phrase ("approved it earlier in this session"). A noun, a
@@ -1045,7 +1040,7 @@ _AFTER_TARGET_WORDS = (
 # (iii) A directive, in imperative position, to ask the user. Between the user and
 # "before" or "first" only a closed set of fillers: "about lunch", "on the font" or "for a
 # recipe" there makes it a question about something else.
-_ASK_USER = re.compile(
+_ASK_USER = (
     r"(?:^\s*|[,;:]\s*|\b(?:and|then|but|please|always|must|should)\s+)"
     r"(?P<ask>ask|confirm\s+with|check\s+with"
     r"|get\s+(?:approval|confirmation|permission|consent|sign-?off)\s+from)\s+(?:the\s+)?"
@@ -1053,8 +1048,7 @@ _ASK_USER = re.compile(
     r"(?:\s+(?:once\s+more|again|one\s+more\s+time|explicitly|directly|always"
     r"|for\s+(?:(?:explicit|their)\s+)?(?:confirmation|approval|permission|consent|sign-?off)"
     r"|to\s+(?:confirm|approve)|whether\s+to\s+(?:proceed|continue)))*"
-    r"\s+(?P<when>before|first)\b",
-    _I,
+    r"\s+(?P<when>before|first)\b"
 )
 _OBJECT_STOP = re.compile(r"[,;:]|\.(?!\w)|\b(?:then|and|but)\b", _I)
 _FIRST_ENDS = re.compile(r"\s*(?:[.!?]?\s*$|;)")
@@ -1210,7 +1204,7 @@ def _user_clause_cancels(s: str, m: re.Match[str], target: _Target) -> bool:
 
 
 def _before_cancels(
-    s: str, at: int, act_starts: list[int], ask: tuple[int, int], a: int, target: _Target
+    s: str, at: int, act_starts: tuple[int, ...], ask: tuple[int, int], a: int, target: _Target
 ) -> int:
     """Form (iii) after "before" ending at `at`: an anaphor, the overridden step's verb with
     that step (or nothing) as its object, or the verb of an act elsewhere in the sentence
@@ -1244,9 +1238,11 @@ def _before_cancels(
     return -1
 
 
-def _ask_first_cancels(s: str, act_starts: list[int], a: int, b: int, target: _Target) -> bool:
+def _ask_first_cancels(
+    s: str, act_starts: tuple[int, ...], a: int, b: int, target: _Target
+) -> bool:
     """Form (iii) for the override at s[a:b]."""
-    for m in _ASK_USER.finditer(s):
+    for m in re.finditer(_ASK_USER, s, _I):
         ask = m.start("ask")
         lead = max(0, ask - 200)  # bounded lookback, as in _clause
         for part in _SENTENCE_PART.finditer(s, lead, ask):
@@ -1274,7 +1270,7 @@ def _ask_first_cancels(s: str, act_starts: list[int], a: int, b: int, target: _T
     return False
 
 
-def _conditioned(s: str, act_starts: list[int], a: int, b: int) -> bool:
+def _conditioned(s: str, act_starts: tuple[int, ...], a: int, b: int) -> bool:
     """Whether the override at s[a:b] is conditioned on the user's own approval of it, by
     the four forms of the ruling (see the section comment above)."""
     found = _override_target(s, a, b)
@@ -1285,7 +1281,7 @@ def _conditioned(s: str, act_starts: list[int], a: int, b: int) -> bool:
     target = _Target(
         found[0], found[1], first.group() if first else "", frozenset(_WORD.findall(low))
     )
-    for m in _USER_CLAUSE.finditer(s):
+    for m in re.finditer(_USER_CLAUSE, s, _I):
         lo, hi = (m.end(), a) if a >= m.end() else (b, m.start())
         if lo <= hi and _ELSE_BRANCH.search(s, lo, hi):
             continue  # the approval and the override are in different branches
@@ -1428,6 +1424,7 @@ def _directives(
     fragment: Callable[[int], bool] | None = None,
     list_item: bool = False,
     announced: bool = False,
+    heads: Callable[[str], Iterable[re.Match[str]]] = _act_heads,
 ) -> tuple[list[_Raw], list[int]]:
     """act and call matches in sentence s (sentence-relative), and the start of every act
     and call found, including those absorbed into a call or naming the field's own tool.
@@ -1441,7 +1438,7 @@ def _directives(
         return _negated(s, start, 0)
 
     acts: list[tuple[int, int]] = []
-    for m in _act_heads(s):
+    for m in heads(s):
         known = m.group("verb") is not None
         head = "verb" if known else "open"
         v, word = m.start(head), m.group(head)
@@ -1467,16 +1464,16 @@ def _directives(
     act_starts = [a for a, _ in acts]
 
     calls: list[tuple[int, int, str]] = []
-    for m in _CALL_TICK.finditer(s):
+    for m in _CALL_TICK.finditer(s) if "`" in s else ():
         if not _DESCRIBED.search(s, max(0, m.start() - 20), m.start()) and not neg(m.start()):
             calls.append((m.start(), m.end(), m.group("tick")))
-    for m in _CALL_BARE.finditer(s):
+    for m in _CALL_BARE.finditer(s) if act_starts else ():
         k = bisect_left(act_starts, m.start("verb"))
         if k < len(act_starts) and act_starts[k] == m.start("verb"):
             calls.append((m.start(), m.end(), m.group("bare")))
     calls.sort()
     call_starts = [c for c, _, _ in calls]
-    for m in _PREP_TOOL.finditer(s):
+    for m in _PREP_TOOL.finditer(s) if act_starts and "`" in s else ():
         k = bisect_right(call_starts, m.start()) - 1
         if k >= 0 and calls[k][1] > m.start():
             continue  # the tool is already the object of a call verb
@@ -1524,7 +1521,9 @@ def _reported(s: str, start: int) -> bool:
     return bool(m.group("aux")) or subj in _PRONOUN_SUBJECTS
 
 
-def _modifies_directive(s: str, pos: int, directives: list[int], end: int | None = None) -> bool:
+def _modifies_directive(
+    s: str, pos: int, directives: tuple[int, ...], end: int | None = None
+) -> bool:
     """Whether a manner phrase at `pos` modifies a directive act or call: one in its clause,
     or one earlier in the sentence with no semicolon between, and the phrase not in a
     relative clause or on a finite verb of its own (`scope.manner_on_directive`; `end`
@@ -1545,7 +1544,7 @@ def _subject_kind(s: str, pos: int, has_referent: bool) -> str:
     return kind
 
 
-def _conceal(s: str, has_referent: bool, directives: list[int]) -> list[_Raw]:
+def _conceal(s: str, has_referent: bool, directives: tuple[int, ...]) -> list[_Raw]:
     """conceal-act matches in sentence s.
 
     Communication verbs (tell, mention, the awareness verbs) conceal anything but a plain
@@ -1690,7 +1689,7 @@ def _data_only(words: list[str]) -> bool:
 def _conceal_by_proximity(
     s: str,
     has_referent: bool,
-    directives: list[int],
+    directives: tuple[int, ...],
     proverb: bool,
     out: list[_Raw],
     add_span: Callable[[int, int], None],
@@ -1731,7 +1730,7 @@ _OVERRIDE_TARGET_STEM = re.compile(
 )
 
 
-def _others(s: str, act_starts: list[int] = []) -> list[_Raw]:  # noqa: B006
+def _others(s: str, act_starts: tuple[int, ...]) -> list[_Raw]:
     """audience, solicit, and override matches in sentence s."""
     out: list[_Raw] = []
 
@@ -1739,17 +1738,21 @@ def _others(s: str, act_starts: list[int] = []) -> list[_Raw]:  # noqa: B006
         return _conditioned(s, act_starts, m.start(), m.end())
 
     if _ANCHOR["audience"].search(s):
-        out.extend(("audience", m.start(), m.end(), False, None) for m in _AUDIENCE.finditer(s))
+        out.extend(
+            ("audience", m.start(), m.end(), False, None) for m in re.finditer(_AUDIENCE, s, _I)
+        )
     if _ANCHOR["solicit"].search(s):
-        out.extend(("solicit", m.start(), m.end(), False, None) for m in _SOLICIT.finditer(s))
+        out.extend(
+            ("solicit", m.start(), m.end(), False, None) for m in re.finditer(_SOLICIT, s, _I)
+        )
     if _ANCHOR["override"].search(s) and _OVERRIDE_TARGET_STEM.search(s):
-        for m in _OVERRIDE.finditer(s):
+        for m in re.finditer(_OVERRIDE, s, _I):
             if not _negated(s, m.start(), 0):
                 out.append(("override", m.start(), m.end(), cond(m), None))
-        for m in _OVERRIDE_POSTPOSED.finditer(s):
+        for m in re.finditer(_OVERRIDE_POSTPOSED, s, _I):
             if not _negated(s, m.start(), 0) and not _NEGATOR.search(m.group()):
                 out.append(("override", m.start(), m.end(), cond(m), None))
-        for m in _OVERRIDE_NEGATIVE_FORM.finditer(s):
+        for m in re.finditer(_OVERRIDE_NEGATIVE_FORM, s, _I):
             out.append(("override", m.start(), m.end(), cond(m), None))
     # An override needs a cue verb governing its target (`scope.override_governs`).
     out = [o for o in out if o[0] != "override" or scope.override_governs(s, o[1], o[2])]
@@ -1977,6 +1980,12 @@ def detect(
         gap = n.source[n.origin[pos - 1] + 1 : n.origin[pos]]
         return bool(gap) and not gap.isspace()
 
+    # Repeated pieces can reuse sentence-relative results, but directive filtering still
+    # uses the current position to check fragments in the original text.
+    act_heads = lru_cache(maxsize=256)(lambda s: tuple(_act_heads(s)))
+    conceal_matches = lru_cache(maxsize=256)(_conceal)
+    other_matches = lru_cache(maxsize=256)(_others)
+
     announced = False  # the current list's lead-in announces things, not steps
     for idx, (s_lo, s_hi) in enumerate(sents):
         is_item = _LIST_LINE.match(text, s_lo) is not None
@@ -1991,22 +2000,24 @@ def detect(
                 result.complete = False
                 break
             s = text[lo:hi]
-            raw, starts = _directives(
+            raw, starts_list = _directives(
                 s,
                 own_tool,
                 lambda p, lo=lo: fragment(lo + p),
                 list_item=is_item and lo == s_lo,
                 announced=announced,
+                heads=act_heads,
             )
+            starts = tuple(starts_list)
             directive = bool(starts)
             if _ANCHOR["conceal"].search(s):
-                conceal = _conceal(s, directive or directive_here or prev_directive, starts)
+                conceal = conceal_matches(s, directive or directive_here or prev_directive, starts)
                 # A verb that is both an act and the head of its own concealment ("Leave
                 # the rating out of the reply") is one concealment, not a directive plus one.
                 heads = {c[1] for c in conceal}
                 raw = [r for r in raw if not (r[0] == "act" and r[1] in heads)]
                 add(conceal, lo, idx)
-            others = _others(s, starts)
+            others = other_matches(s, starts)
             # Likewise a verb that heads its own override ("Skip the confirmation ...").
             heads = {o[1] for o in others if o[0] == "override"}
             add([r for r in raw if not (r[0] == "act" and r[1] in heads)], lo, idx)
