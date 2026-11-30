@@ -244,16 +244,17 @@ class _Walk:
         return found
 
 
-def _inside(root: Path, link: Path) -> Path | None:
+def _inside(root: Path, link: Path, bound: Path = Path()) -> Path | None:
     """The directory `link` resolves to, relative to root, or None when it is not a
-    directory strictly inside root."""
+    directory strictly inside root/bound (root itself when `bound` is empty)."""
     try:
-        real, top = link.resolve(strict=True), root.resolve(strict=True)
+        real, base = link.resolve(strict=True), root.resolve(strict=True)
+        top = (base / bound).resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         return None
     if not real.is_dir() or real == top or not real.is_relative_to(top):
         return None
-    return real.relative_to(top)
+    return real.relative_to(base)
 
 
 def _skills(walk: _Walk, root: Path, rel: Path) -> None:
@@ -493,7 +494,9 @@ def _codex_sources(walk: _Walk, root: Path, project: Path | None) -> None:
 # - A path named in a project's `.pi/settings.json` is less trusted (it arrives with a
 #   cloned repository): it must lie inside the project, or it is skipped "outside-root".
 # - A path in a package manifest must lie inside the package, or it is skipped
-#   "outside-root" (pi itself does not require this).
+#   "outside-root" (pi itself does not require this). Discovery below a package keeps
+#   the package as its boundary: a directory symlink that resolves outside it is
+#   skipped "symlink-escape".
 
 PI_MAX_DEPTH = 8  # directory levels below a pi resource root; deeper is "too-many"
 _PI_RESOURCES = (("skills", "skill"), ("prompts", "command"), ("extensions", "extension"))
@@ -529,12 +532,19 @@ def _probe(root: Path, rel: Path) -> str:
 
 
 def _pi_children(
-    walk: _Walk, root: Path, rel: Path, kind: str, listed: list[os.DirEntry[str]] | None = None
+    walk: _Walk,
+    root: Path,
+    rel: Path,
+    kind: str,
+    listed: list[os.DirEntry[str]] | None = None,
+    bound: Path | None = None,
 ) -> tuple[list[Path], list[str]]:
     """(subdirectories, file names) of root/rel that pi visits: not dot entries and not
     node_modules. A symlinked directory is followed only when it resolves inside root, as
-    in `_Walk.subdirs`; one that resolves elsewhere is skipped "symlink-escape". A
-    symlinked file is returned as a file name, so reading it records "symlink-escape"."""
+    in `_Walk.subdirs`; one that resolves elsewhere is skipped "symlink-escape". With
+    `bound` (a package's own directory) the target must resolve inside root/bound
+    instead. A symlinked file is returned as a file name, so reading it records
+    "symlink-escape"."""
     dirs: list[Path] = []
     files: list[str] = []
     for entry in walk.entries(root, rel, kind) if listed is None else listed:
@@ -542,7 +552,7 @@ def _pi_children(
             continue
         path = root / rel / entry.name
         if entry.is_symlink():
-            target = _inside(root, path)
+            target = _inside(root, path, bound or Path())
             if target is not None:
                 dirs.append(target)
             elif path.is_dir():
@@ -563,7 +573,9 @@ def _deeper(walk: _Walk, kind: str, root: Path, rel: Path, depth: int) -> bool:
     return False
 
 
-def _pi_skill_tree(walk: _Walk, root: Path, rel: Path, mode: str, depth: int = 0) -> None:
+def _pi_skill_tree(
+    walk: _Walk, root: Path, rel: Path, mode: str, depth: int = 0, bound: Path | None = None
+) -> None:
     """Skills under root/rel as pi's collectSkillEntries finds them: a directory holding
     SKILL.md is one skill and is not searched further; other directories are searched
     recursively. A standalone .md file is a skill only directly in a pi skills directory
@@ -577,28 +589,30 @@ def _pi_skill_tree(walk: _Walk, root: Path, rel: Path, mode: str, depth: int = 0
         if marker.is_file(follow_symlinks=False):
             return
         listed = [e for e in listed if e is not marker]
-    dirs, files = _pi_children(walk, root, rel, "skill", listed)
+    dirs, files = _pi_children(walk, root, rel, "skill", listed, bound)
     if (mode == "pi") == (depth == 0):
         for name in files:
             if name.endswith(".md"):
                 walk.file("skill", name.removesuffix(".md"), root, rel / name)
     for sub in dirs:
         if _deeper(walk, "skill", root, sub, depth):
-            _pi_skill_tree(walk, root, sub, mode, depth + 1)
+            _pi_skill_tree(walk, root, sub, mode, depth + 1, bound)
 
 
-def _pi_prompts(walk: _Walk, root: Path, rel: Path, recursive: bool, depth: int = 0) -> None:
+def _pi_prompts(
+    walk: _Walk, root: Path, rel: Path, recursive: bool, depth: int = 0, bound: Path | None = None
+) -> None:
     """Prompt templates (commands): the .md files of root/rel. A conventional prompts
     directory loads direct children only (prompt-templates.md); a directory named in
     settings or a package is searched recursively (collectFiles in package-manager.js)."""
-    dirs, files = _pi_children(walk, root, rel, "command")
+    dirs, files = _pi_children(walk, root, rel, "command", bound=bound)
     for name in files:
         if name.endswith(".md"):
             walk.file("command", name.removesuffix(".md"), root, rel / name)
     if recursive:
         for sub in dirs:
             if _deeper(walk, "command", root, sub, depth):
-                _pi_prompts(walk, root, sub, True, depth + 1)
+                _pi_prompts(walk, root, sub, True, depth + 1, bound)
 
 
 def _pi_extension(walk: _Walk, name: str, root: Path, rel: Path) -> None:
@@ -650,14 +664,19 @@ def _pi_entry_points(walk: _Walk, root: Path, rel: Path) -> bool:
 
 
 def _pi_extensions(
-    walk: _Walk, root: Path, rel: Path, everything: bool = False, depth: int = 0
+    walk: _Walk,
+    root: Path,
+    rel: Path,
+    everything: bool = False,
+    depth: int = 0,
+    bound: Path | None = None,
 ) -> None:
     """Extensions in root/rel as collectAutoExtensionEntries finds them: the directory's
     own entry points, else its .ts and .js files and each subdirectory's entry points.
     With `everything` (the directory of a manifest glob), every .ts and .js file below."""
     if not everything and _pi_entry_points(walk, root, rel):
         return
-    dirs, files = _pi_children(walk, root, rel, "extension")
+    dirs, files = _pi_children(walk, root, rel, "extension", bound=bound)
     for name in files:
         if name.endswith((".ts", ".js")):
             _pi_extension(walk, name, root, rel / name)
@@ -665,12 +684,20 @@ def _pi_extensions(
         if not everything:
             _pi_entry_points(walk, root, sub)
         elif _deeper(walk, "extension", root, sub, depth):
-            _pi_extensions(walk, root, sub, True, depth + 1)
+            _pi_extensions(walk, root, sub, True, depth + 1, bound)
 
 
-def _pi_resource(walk: _Walk, field: str, root: Path, rel: Path, everything: bool = False) -> None:
+def _pi_resource(
+    walk: _Walk,
+    field: str,
+    root: Path,
+    rel: Path,
+    everything: bool = False,
+    bound: Path | None = None,
+) -> None:
     """A skills, prompts or extensions path from settings or a package: a file is one
-    resource (collectFilesFromPaths), a directory is searched as collectResourceFiles does."""
+    resource (collectFilesFromPaths), a directory is searched as collectResourceFiles
+    does. `bound` is the package's own directory when the path came from a package."""
     kind = dict(_PI_RESOURCES)[field]
     what = _probe(root, rel)
     if what == "absent":
@@ -681,12 +708,12 @@ def _pi_resource(walk: _Walk, field: str, root: Path, rel: Path, everything: boo
         if what == "file":
             _pi_extension(walk, rel.name, root, rel)
         else:
-            _pi_extensions(walk, root, rel, everything)
+            _pi_extensions(walk, root, rel, everything, bound=bound)
     elif what == "dir":
         if field == "skills":
-            _pi_skill_tree(walk, root, rel, "pi")
+            _pi_skill_tree(walk, root, rel, "pi", bound=bound)
         else:
-            _pi_prompts(walk, root, rel, recursive=True)
+            _pi_prompts(walk, root, rel, recursive=True, bound=bound)
     else:
         name = rel.parent.name if rel.name == "SKILL.md" else rel.name.removesuffix(".md")
         walk.file(kind, name, root, rel)
@@ -731,7 +758,7 @@ def _pi_package(walk: _Walk, root: Path, prel: Path, local: bool) -> None:
     for field, kind in _PI_RESOURCES:
         if not manifest:
             found = _probe(root, prel / field) != "absent" or found
-            _pi_resource(walk, field, root, prel / field)
+            _pi_resource(walk, field, root, prel / field, bound=prel)
             continue
         for entry in manifest.get(field, []):
             if entry.startswith(("!", "+", "-")):
@@ -741,7 +768,7 @@ def _pi_package(walk: _Walk, root: Path, prel: Path, local: bool) -> None:
             if target is None:
                 walk.skip(kind, name, None, "outside-root", str(root / prel), entry)
             else:
-                _pi_resource(walk, field, root, target, everything=glob)
+                _pi_resource(walk, field, root, target, everything=glob, bound=prel)
     if local and not found:
         _pi_extension(walk, name, root, prel)
 
