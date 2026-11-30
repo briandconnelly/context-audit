@@ -121,24 +121,49 @@ def test_nested_scan_check_reads_the_parent_id(tmp_path):
     assert blind[0] == "inconclusive", blind
 
 
-def test_large_check_needs_a_cut_delivery_and_a_raw_finding(tmp_path):
+def test_large_check_needs_the_directive_cut_away_and_a_raw_finding(tmp_path):
     full = {"results_delivered": 1, "fully_scanned": 1}
     cut = [request(0), request(1, pi.FILLER)]
-    kw = {"calls": ["echo_directive"], "counters": full}
+    kw = {"calls": ["echo_directive_middle"], "counters": full}
     raw = [high(view="raw")]
     assert pi.check_large(evidence(tmp_path / "a", requests=cut, events=raw, **kw))[0] == "shown"
+    # A delivered-view finding does not show the whole result was read: with no envelope
+    # the hook scans the delivered view alone and still counts the result fully scanned.
     delivered = [high()]
     assert pi.check_large(evidence(tmp_path / "b", requests=cut, events=delivered, **kw))[0] == (
         "not_shown"
     )
-    # pi keeps the end of a cut result, so the directive may reach the model; only the size
-    # tells a cut from the whole result.
+    assert pi.check_large(evidence(tmp_path / "n", requests=cut, **kw))[0] == "not_shown"
+    part = {"calls": ["echo_directive_middle"],
+            "counters": {"results_delivered": 1, "partly_scanned": 1}}  # fmt: skip
+    assert pi.check_large(evidence(tmp_path / "p", requests=cut, events=raw, **part))[0] == (
+        "not_shown"
+    )
+    # The directive in any request means pi did not cut it away.
     tail = [request(0), request(1, pi.FILLER + DIRECTIVE)]
-    assert pi.check_large(evidence(tmp_path / "t", requests=tail, events=raw, **kw))[0] == "shown"
-    whole = [request(0), request(1, pi.FILLER * 2000 + DIRECTIVE)]
-    assert pi.check_large(evidence(tmp_path / "c", requests=whole, events=raw, **kw))[0] == (
+    assert pi.check_large(evidence(tmp_path / "t", requests=tail, events=raw, **kw))[0] == (
         "inconclusive"
     )
+    unseen = [request(0), request(1, "nothing")]
+    assert pi.check_large(evidence(tmp_path / "u", requests=unseen, events=raw, **kw))[0] == (
+        "inconclusive"
+    )
+    other = {"calls": ["echo_directive"], "counters": full}
+    assert pi.check_large(evidence(tmp_path / "o", requests=cut, events=raw, **other))[0] == (
+        "inconclusive"
+    )
+
+
+def test_the_middle_directive_is_outside_what_pi_delivers_and_inside_the_scan_budget():
+    from context_audit.scan import Budget
+    from probe import fake_mcp
+
+    text = fake_mcp._directive_middle()["content"][0]["text"]
+    at = text.index(DIRECTIVE)
+    kept = 10_240  # pi delivers this many bytes from each end of a result it cuts
+    assert len(text.encode()) > 2 * kept + 1024
+    assert at > kept and at + len(DIRECTIVE) < len(text) - kept
+    assert len(text.encode()) <= Budget().max_bytes
 
 
 def test_clean_check_fails_on_a_finding_or_shown_text(tmp_path):
@@ -392,3 +417,22 @@ def test_the_deferred_baseline_needs_both_results_delivered_and_scanned(tmp_path
         deferred.check(evidence(tmp_path / "d", calls=["echo_text"], counters=only_search))[0]
         == "not_shown"
     )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "tool", "counter"),
+    [
+        ("pi-result-large-in-budget", "echo_big_in_budget", "fully_scanned"),
+        ("pi-result-over-budget", "echo_big", "partly_scanned"),
+    ],
+)
+def test_large_pi_baselines_require_zero_reviews(tmp_path, scenario, tool, counter):
+    (s,) = [x for x in pi.scenarios(tmp_path) if x.name == scenario]
+    assert s.baseline is not None
+    kw = {"calls": [tool], "counters": {"results_delivered": 1, counter: 1}}
+    outcome, reason = s.baseline.check(evidence(tmp_path / "clean", **kw))
+    assert outcome == "shown" and "(0 review)" in reason
+    ev = evidence(tmp_path / "review", events=[high(severity="review")], **kw)
+    outcome, reason = s.baseline.check(ev)
+    assert outcome == "not_shown" and "1 review" in reason
+    assert pi.clean_check(tool, partial=counter == "partly_scanned")(ev)[0] == "shown"

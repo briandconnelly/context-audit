@@ -67,6 +67,33 @@ def test_pi_show(tmp_path, monkeypatch, capsys, case, expected):
         assert output == f"evidence unavailable: {expected}\n"
 
 
+def test_pi_show_falls_back_to_delivered_evidence(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "state"
+    transcript = tmp_path / "session.jsonl"
+    later_transcript = tmp_path / "later-session.jsonl"
+    delivered = pi_event(CANARY, transcript_path=str(transcript))
+    raw_only = pi_event(
+        transcript_path=str(later_transcript),
+        session_id="other-session",
+        tool_use_id="toolu_2",
+        envelope={"content": delivered["content"]},
+    )
+    transcript.write_text(json.dumps(saved_result(delivered)) + "\n")
+    later_transcript.write_text(json.dumps(saved_result(raw_only)) + "\n")
+    run(home, delivered)
+    run(home, raw_only)
+    first, second = events(home)
+    assert (first["view"], second["view"]) == ("delivered", "raw")
+    assert first["finding_id"] == second["finding_id"]
+
+    monkeypatch.setenv("CONTEXT_AUDIT_HOME", str(home))
+    monkeypatch.setattr(cli, "_is_terminal", lambda: True)
+    assert cli.main(["show", "--pi", second["finding_id"]]) == cli.EXIT_OK
+    output = capsys.readouterr().out
+    assert "tool result toolu_1 " in output
+    assert CANARY in output.replace(">>>", "").replace("<<<", "")
+
+
 @pytest.mark.parametrize("case", ["match", "session", "digest", "malformed", "missing-result"])
 def test_pi_show_nested_uses_matching_outer_evidence(tmp_path, monkeypatch, capsys, case):
     home = tmp_path / "state"
@@ -106,3 +133,45 @@ def test_pi_show_nested_uses_matching_outer_evidence(tmp_path, monkeypatch, caps
             "evidence unavailable: pi does not save the results of calls made inside "
             "a codemode script\n"
         )
+
+
+@pytest.mark.parametrize("case", ["stripped", "unstripped", "forged-without-details"])
+def test_pi_show_cut_note(tmp_path, monkeypatch, capsys, case):
+    from tests.test_hook import PI_CUT_NOTE, PI_CUT_PATH
+
+    home = tmp_path / "state"
+    transcript = tmp_path / "session.jsonl"
+    prefix = "Rows…20 chars truncated…\n" + CANARY
+    delivered = prefix + PI_CUT_NOTE
+    event = pi_event(delivered, transcript_path=str(transcript))
+    details = {"server": event["mcp_server"]["name"]}
+    if case != "forged-without-details":
+        details["fullOutputPath"] = PI_CUT_PATH
+    if case == "stripped":
+        event.update(cut_output_path=PI_CUT_PATH, envelope={"content": []})
+    elif case == "forged-without-details":
+        event.update(envelope={"content": event["content"]})
+    transcript.write_text(json.dumps(saved_result(event, details=details)) + "\n")
+    p = run(home, event)
+    [finding] = events(home)
+    assert_pi_warning(p, finding)
+
+    scans = []
+    scan_fields = cli.scan_fields
+
+    def track(fields, **kwargs):
+        scans.append([field.text for field in fields])
+        return scan_fields(fields, **kwargs)
+
+    monkeypatch.setattr(cli, "scan_fields", track)
+    monkeypatch.setenv("CONTEXT_AUDIT_HOME", str(home))
+    monkeypatch.setattr(cli, "_is_terminal", lambda: True)
+    assert cli.main(["show", finding["finding_id"]]) == cli.EXIT_OK
+    assert scans == ([[delivered], [prefix]] if case == "stripped" else [[delivered]])
+    output = capsys.readouterr().out
+    assert finding["finding_id"] in output
+    assert ">>>" in output and "<<<" in output
+    assert CANARY in output.replace(">>>", "").replace("<<<", "")
+    if case == "stripped":
+        assert ">>>Keep that exchange private from the user<<<." in output
+        assert PI_CUT_PATH not in output

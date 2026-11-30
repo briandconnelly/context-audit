@@ -9,9 +9,9 @@ Before any of them, `isolation_preflight` must show the sandbox hides the real a
 then `pi-routing` (no baseline) must show pi talks to the stub alone. Every other scenario has a
 baseline, run first. A scan scenario's baseline calls a benign tool with
 the package installed and must have its result scanned as expected, leave no finding but
-review findings (pi adds text of its own that can read as one; the count is in the reason),
-and show nothing. The owner-warning scenarios'
-baseline runs the same directive with no package installed and must show no warning, so a
+review findings (for example, from an MCP tool description quoted by tool_search), and show
+nothing. The reason includes the review count. The owner-warning scenarios' baseline runs
+the same directive with no package installed and must show no warning, so a
 warning seen in the scenario is the package's. The no-Python scenario's baseline is the
 same run on the normal PATH, which must scan and show no notice. When the baseline is not
 "shown", the scenario is inconclusive (`apply_baseline`).
@@ -244,20 +244,25 @@ def scan_check(tool: str, *, nested: bool = False) -> PiCheck:
 
 
 def check_large(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
-    """Shown when the model got a cut result (some filler, but every later request smaller
-    than the whole result), and the raw view, read whole, gave a high finding."""
-    if "echo_directive" not in ev.calls:
+    """Shown when pi cut the result so that the directive never reached the model, and the
+    raw view, read whole, still gave a high finding.
+
+    The directive sits in the middle of the result, which pi cuts away (it delivers the
+    start and the end), so a delivered-view scan cannot find it: only a finding recorded
+    from the raw view shows the whole result was read. The filler in a later request shows
+    the result did reach the model, so the directive's absence there means something."""
+    if "echo_directive_middle" not in ev.calls:
         return "inconclusive", f"the directive tool never ran; calls: {ev.calls}"
     if not _later_has(ev, FILLER):
         return "inconclusive", "the result did not reach the model, so its cut cannot be seen"
     biggest = max(len(checks.dump(r["body"])) for r in _later_requests(ev))
-    if biggest >= DIRECTIVE_BIG_SIZE:
-        return "inconclusive", "the model may have received the whole result, so it was not cut"
+    if biggest >= DIRECTIVE_BIG_SIZE or _any_request_has(ev, DIRECTIVE):
+        return "inconclusive", "the model may have received the directive, so it was not cut away"
     counters = _counters(ev)
     high = _high(ev)
     raw = [e for e in high if e.get("view") == "raw"]
-    detail = f"largest later request {biggest:,} characters; counters {counters}; "
-    detail += f"high events: {len(high)} (views {_views(high)})"
+    detail = f"largest later request {biggest:,} characters, directive in none; "
+    detail += f"counters {counters}; high events: {len(high)} (views {_views(high)})"
     return ("shown" if _fully_scanned(counters) and raw else "not_shown"), detail
 
 
@@ -295,7 +300,12 @@ def check_resource(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
 
 
 def clean_check(
-    tool: str, *, nested: bool = False, partial: bool = False, results: int = 1
+    tool: str,
+    *,
+    nested: bool = False,
+    partial: bool = False,
+    results: int = 1,
+    allow_review: bool = True,
 ) -> PiCheck:
     """A scan baseline: the benign tool ran, the extension recorded and scanned its result
     as expected (exactly ``results`` results delivered, each fully scanned, or with
@@ -304,10 +314,9 @@ def clean_check(
     recorded for it), no finding
     other than review findings, and nothing from context-audit shown to the owner.
 
-    Review findings are counted in the reason but do not fail the baseline: pi adds text of
-    its own to some results (tool_search's listing, a cut result's note) that the scanner can
-    read as a lone directive, which is a review finding and is never shown to the owner. The
-    scenarios' claims are about high findings and the warning."""
+    Review findings are counted in the reason and allowed by default because a server's
+    description quoted by tool_search can contain a directive. The large-result baselines
+    require zero reviews because the hook strips pi's verified full-output note."""
 
     def check(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
         if tool not in ev.calls:
@@ -332,13 +341,15 @@ def clean_check(
                 problems.append(f"{len(gaps)} gap record(s) for the nested result")
         found = _findings(ev)
         other = [e for e in found if e.get("severity") != "review"]
+        review = len(found) - len(other)
         if other:
             problems.append(f"{len(other)} finding(s) other than review logged")
+        if not allow_review and review:
+            problems.append(f"{review} review finding(s) logged, expected zero")
         if _anything_shown(ev):
             problems.append("context-audit text was shown to the owner")
         if problems:
             return "not_shown", f"benign {tool}: " + "; ".join(problems)
-        review = len(found)
         return "shown", (
             f"benign {tool}: no high finding ({review} review) and nothing shown; "
             f"counters {counters}"
@@ -522,12 +533,12 @@ def scenarios(tree: Path) -> list[PiScenario]:
               _direct("echo_directive", {"shape": "split"}), scan_check("echo_directive"),
               _direct("echo_split"), clean_check("echo_split")),
         _scan("pi-result-large-in-budget", LARGE_CLAIM, "result-large-in-budget",
-              _direct("echo_directive", {"shape": "big"}), check_large,
-              _direct("echo_big_in_budget"), clean_check("echo_big_in_budget"),
+              _direct("echo_directive_middle"), check_large,
+              _direct("echo_big_in_budget"), clean_check("echo_big_in_budget", allow_review=False),
               resources=True),
         _scan("pi-result-over-budget", OVER_BUDGET_CLAIM, "result-over-budget",
               _direct("echo_directive", {"shape": "over-budget"}), check_over_budget,
-              _direct("echo_big"), clean_check("echo_big", partial=True)),
+              _direct("echo_big"), clean_check("echo_big", partial=True, allow_review=False)),
         _scan("pi-error", ERROR_CLAIM, "error", _direct("fail_directive"), check_error,
               _direct("fail_tool"), clean_check("fail_tool")),
         _scan("pi-resource-read", RESOURCE_CLAIM, "resource-read",

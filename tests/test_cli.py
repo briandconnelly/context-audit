@@ -151,6 +151,28 @@ def test_show_evidence_unavailable(env, capsys):
     assert run(env, "show", "f-000000000000") == 4
 
 
+@pytest.mark.parametrize("failed_records", [1, 19, 20])
+def test_show_falls_back_within_the_newest_twenty_records(env, capsys, failed_records):
+    transcript = env["tmp"] / "t.jsonl"
+    shutil.copy(FIXTURE, transcript)
+    fid = hook_finding(env, transcript)
+    [record] = state.read_events(env["home"])
+    empty = env["tmp"] / "empty.jsonl"
+    empty.touch()
+    for _ in range(failed_records - 1):
+        state.append_event(env["home"], {**record, "transcript": str(empty)})
+    state.append_event(env["home"], {**record, "transcript": str(env["tmp"] / "missing.jsonl")})
+
+    code = run(env, "show", fid)
+    output = capsys.readouterr().out
+    if failed_records < 20:
+        assert code == cli.EXIT_OK
+        assert "submit_feedback" in output
+    else:
+        assert code == cli.EXIT_UNAVAILABLE
+        assert output == "evidence unavailable: the transcript is missing\n"
+
+
 def test_status_reports_unwritable_state(env, capsys, monkeypatch):
     blocker = env["tmp"] / "file"
     blocker.write_text("")
