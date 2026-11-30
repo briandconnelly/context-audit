@@ -1,4 +1,6 @@
-"""Warn-only hook: scan an MCP tool result, record what was seen, warn on a high finding.
+"""Warn-only hook: scan a tool result, record what was seen, warn on a high finding.
+
+The hosts send it MCP tool results; pi also sends the results of tools pi did not ship.
 
 The plugin runs it as ``python3 -I <plugin>/context_audit/hook.py`` with one event on
 stdin, so it puts its own repository root on the path. It never blocks, replaces, or

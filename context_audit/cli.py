@@ -541,7 +541,7 @@ def _tool_identity(names: list[str], source_id: str) -> tuple[str, str | None]:
 
 
 def _show_pi_tool(entries: list[dict], record: dict, fid: str, root: Path) -> None:
-    from context_audit.ingest import from_pi_event, pi_delivered_content
+    from context_audit.ingest import from_pi_event, pi_delivered_content, pi_names_mcp
 
     path, tuid = record["transcript"], record["tool_use_id"]
     found = False
@@ -562,6 +562,10 @@ def _show_pi_tool(entries: list[dict], record: dict, fid: str, root: Path) -> No
         if not isinstance(name, str):
             continue
         server = server if isinstance(server, str) else None
+        cut = details.get("fullOutputPath") if isinstance(details, dict) else None
+        if not pi_names_mcp(name):
+            # A tool pi did not ship is recorded by name alone: its details are its own.
+            server = cut = None
         if source_id_for(name, server) != record.get("source_id"):
             if server:
                 continue
@@ -579,7 +583,7 @@ def _show_pi_tool(entries: list[dict], record: dict, fid: str, root: Path) -> No
             "mcp_server": {"name": server},
             "content": content,
             "is_error": message.get("isError"),
-            "cut_output_path": details.get("fullOutputPath") if isinstance(details, dict) else None,
+            "cut_output_path": cut,
         }
         ing = from_pi_event(event)
         result = scan_fields(ing.fields, state_root=root, own_tool=ing.tool)
