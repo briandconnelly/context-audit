@@ -240,3 +240,32 @@ def test_pi_refuses_unknown_names_and_report(tmp_path, monkeypatch):
         cli.main(["--host", "pi", "--only", "pkg-error"])
     with pytest.raises(SystemExit):
         cli.main(["--host", "pi", "--report"])
+
+
+def test_a_partial_rerun_keeps_receipts_for_other_frontends_and_modes(tmp_path):
+    from context_audit.receipts import Receipt, write_receipts
+
+    def r(behaviour, status, frontend, mode, host="pi", version="1.7.0"):
+        return Receipt(behaviour, status, version, "0.0.0", frontend, mode, "b", host)
+
+    old = [r("owner-warning", "shown", f, "direct") for f in ("tui", "rpc", "print", "json")]
+    old += [r("result-text", "shown", "json", e) for e in ("direct", "deferred", "codemode")]
+    old += [r("result-text", "shown", "headless", "pre-allowed", "claude", "2.1.330"),
+            r("direct-message", "shown", "terminal", "default", "claude", "2.1.330")]  # fmt: skip
+    write_receipts(tmp_path, old)
+    redo = [r("owner-warning", "not_shown", "rpc", "direct"),
+            r("result-text", "inconclusive", "json", "codemode")]  # fmt: skip
+    cli._merge_receipts(tmp_path, redo)
+    got = {(x.host, x.behaviour, x.frontend, x.mode): x.status for x in read_receipts(tmp_path)}
+    assert len(got) == len(old)
+    assert got[("pi", "owner-warning", "rpc", "direct")] == "not_shown"
+    assert got[("pi", "result-text", "json", "codemode")] == "inconclusive"
+    assert got[("pi", "owner-warning", "tui", "direct")] == "shown"
+    assert got[("pi", "result-text", "json", "direct")] == "shown"
+    assert got[("claude", "result-text", "headless", "pre-allowed")] == "shown"
+    # A Claude Code rerun still replaces its own receipt for the same frontend and mode.
+    cli._merge_receipts(tmp_path, [r("result-text", "not_shown", "headless", "pre-allowed",
+                                     "claude", "2.1.330")])  # fmt: skip
+    got = {(x.host, x.behaviour, x.frontend, x.mode): x.status for x in read_receipts(tmp_path)}
+    assert got[("claude", "result-text", "headless", "pre-allowed")] == "not_shown"
+    assert len(got) == len(old)

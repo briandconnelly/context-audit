@@ -45,13 +45,13 @@ def _save_receipts(home: Path, results: list[Result]) -> Path:
 
 def _merge_receipts(home: Path, new: list[Receipt]) -> Path:
     """Write ``new`` into home/receipts.json, replacing older receipts of the same host,
-    behaviour, version and build, and keeping every other."""
-    redone = {(r.host, r.behaviour, r.host_version, r.plugin_version, r.build) for r in new}
-    kept = [
-        r
-        for r in read_receipts(home)
-        if (r.host, r.behaviour, r.host_version, r.plugin_version, r.build) not in redone
-    ]
+    behaviour, version, build, frontend and mode, and keeping every other."""
+
+    def key(r: Receipt) -> tuple[str, ...]:
+        return (r.host, r.behaviour, r.host_version, r.plugin_version, r.build, r.frontend, r.mode)
+
+    redone = {key(r) for r in new}
+    kept = [r for r in read_receipts(home) if key(r) not in redone]
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_receipts(home, [*kept, *new])
     return home / "receipts.json"
