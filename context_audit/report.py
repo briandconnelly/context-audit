@@ -49,6 +49,7 @@ CAPABILITY_SCOPE = (
 CODEX_CAPABILITY = (
     "Codex hook capabilities have no probe receipt. Observation counts use shared state."
 )
+PI_CAPABILITY = "pi hook capabilities have no probe receipt. Observation counts use shared state."
 VERSION_UNKNOWN = "The installed Claude Code version is unknown, so no receipt can match."
 
 VOIDED_MESSAGE = (
@@ -87,7 +88,8 @@ DECIDER_UNUSABLE = (
 FIXED_MESSAGES = frozenset(
     {SECOND_OPINION, DECIDER_UNUSABLE,
      VOIDED_MESSAGE, TOTAL_UNKNOWN, NOTHING_OBSERVED, MCP_NOT_LISTED, LOG_TRIMMED, NAMES_NOTE,
-     INVESTIGATE, CAPABILITY_SCOPE, VERSION_UNKNOWN, NOT_FULLY_SCANNED}
+     INVESTIGATE, CAPABILITY_SCOPE, CODEX_CAPABILITY, PI_CAPABILITY, VERSION_UNKNOWN,
+     NOT_FULLY_SCANNED}
 )  # fmt: skip
 
 
@@ -124,15 +126,16 @@ def unverified_capability() -> list[dict]:
     return [unverified_entry(b) for b in CAPABILITY_BEHAVIOURS]
 
 
-def observation(counters: Mapping[str, int], malformed: int = 0) -> dict:
-    counts = {n: int(counters.get(n, 0)) for n in COUNTER_NAMES}
+def observation(counters: Mapping[str, int], malformed: int = 0, *, pi: bool = False) -> dict:
+    counts = {n: int(counters.get(n, 0)) for n in COUNTER_NAMES if pi or n != "nested_results"}
     unmatched = max(0, counts["calls_requested"] - counts["results_delivered"])
     return {**counts, "unmatched_requests": unmatched, "malformed_log_records": malformed,
             "total_results": "unknown"}  # fmt: skip
 
 
 _RECORD_STR_KEYS = ("event", "ts", "session", "tool_use_id", "transcript", "source_id",
-                    "finding_id", "severity", "digest", "locator", "outcome", "reason")  # fmt: skip
+                    "finding_id", "severity", "digest", "locator", "outcome", "reason",
+                    "host", "view", "parent_tool_use_id")  # fmt: skip
 
 
 def well_formed(record: object) -> bool:
@@ -214,6 +217,7 @@ def model_report(
     capability: list[dict] | None = None,
     claude_version_known: bool = True,
     codex: bool = False,
+    pi: bool = False,
     outcomes: Mapping[str, str] | None = None,
     malformed: int = 0,
     second_opinion: list[tuple[Source, str]] | None = None,
@@ -242,16 +246,18 @@ def model_report(
             seen.add(item["finding_id"])
             items.append(item)
     items.sort(key=lambda i: (SEVERITIES.index(i["severity"]), i["finding_id"]))
-    obs = observation(counters, malformed)
+    obs = observation(counters, malformed, pi=pi)
     counts = source_counts(sources, outcomes)
     messages = []
     if voided:
         messages.append(VOIDED_MESSAGE)
     messages.append(TOTAL_UNKNOWN)
-    messages.append(CODEX_CAPABILITY if codex else CAPABILITY_SCOPE)
-    if not codex and not claude_version_known:
+    messages.append(PI_CAPABILITY if pi else CODEX_CAPABILITY if codex else CAPABILITY_SCOPE)
+    if not codex and not pi and not claude_version_known:
         messages.append(VERSION_UNKNOWN)
-    if obs["calls_requested"] == 0 and obs["results_delivered"] == 0:
+    # nested_results is present for pi only: a nested result is an observation too.
+    seen_any = obs["calls_requested"] or obs["results_delivered"] or obs.get("nested_results")
+    if not seen_any:
         messages.append(NOTHING_OBSERVED)
     if counts["partly_scanned"] or counts["unreadable"]:
         messages.append(NOT_FULLY_SCANNED)

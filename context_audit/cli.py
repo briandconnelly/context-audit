@@ -33,6 +33,7 @@ from context_audit.report import (  # noqa: E402
     CAPABILITY_SCOPE,
     CODEX_CAPABILITY,
     FINDING_ID,
+    PI_CAPABILITY,
     READ_KINDS,
     TOOL_SURFACES,
     TOTAL_UNKNOWN,
@@ -71,9 +72,24 @@ def _roots(args: argparse.Namespace) -> Roots:
     codex_dir = args.codex_dir
     if args.codex and codex_dir is None:
         codex_dir = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    pi_dir = args.pi_dir
+    if args.pi and pi_dir is None:
+        env = os.environ.get("PI_CODING_AGENT_DIR")
+        pi_dir = Path(env).expanduser() if env else Path.home() / ".pi" / "agent"
     return Roots(
-        args.claude_dir or base.claude_dir, args.claude_json or base.claude_json, project, codex_dir
+        args.claude_dir or base.claude_dir,
+        args.claude_json or base.claude_json,
+        project,
+        codex_dir,
+        pi_dir,
     )
+
+
+def _host_conflict(args: argparse.Namespace) -> bool:
+    """Whether both --pi (or --pi-dir) and --codex (or --codex-dir) were given."""
+    pi = getattr(args, "pi", False) or getattr(args, "pi_dir", None) is not None
+    codex = getattr(args, "codex", False) or getattr(args, "codex_dir", None) is not None
+    return pi and codex
 
 
 def _open_state() -> Path:
@@ -92,6 +108,8 @@ def _open_state() -> Path:
 def _capability(root: Path, args: argparse.Namespace) -> dict:
     """model_report arguments from the receipts that match the installed Claude Code and
     this plugin."""
+    if args.pi or args.pi_dir is not None:
+        return {"pi": True}
     if args.codex or args.codex_dir is not None:
         return {"codex": True}
     version = installed_claude_version()
@@ -126,7 +144,7 @@ def _print_selftest(results: list[SelfTest]) -> None:
         print(f"  {t.entry}: {verdict} (missed {len(t.missed)}, flagged {len(t.flagged)})")
 
 
-_CAPABILITY_MESSAGES = (CAPABILITY_SCOPE, CODEX_CAPABILITY, VERSION_UNKNOWN)
+_CAPABILITY_MESSAGES = (CAPABILITY_SCOPE, CODEX_CAPABILITY, PI_CAPABILITY, VERSION_UNKNOWN)
 
 
 def _print_coverage(rep: dict) -> None:
@@ -346,7 +364,7 @@ def _show_static(record: dict, fid: str, args: argparse.Namespace, root: Path) -
     _print_spans(match, fields)
 
 
-def _transcript_entries(path: str, tool_use_id: str) -> list[dict]:
+def _transcript_entries(path: str, tool_use_id: str, *, pi: bool = False) -> list[dict]:
     """The transcript's JSON lines that mention tool_use_id."""
     try:
         info = os.stat(path)
@@ -354,16 +372,27 @@ def _transcript_entries(path: str, tool_use_id: str) -> list[dict]:
         raise _Unavailable("the transcript is missing") from None
     if not stat.S_ISREG(info.st_mode) or info.st_size > TRANSCRIPT_MAX_BYTES:
         raise _Unavailable("the transcript is not a readable file")
-    needle = tool_use_id.encode()
+    needles = (
+        tuple(
+            json.dumps(tool_use_id, ensure_ascii=ascii_only).encode("utf-8", "surrogatepass")
+            for ascii_only in (True, False)
+        )
+        if pi
+        else (tool_use_id.encode(),)
+    )
     entries = []
     try:
         with open(path, "rb") as fh:
-            for line in fh:
-                if needle not in line:
+            remaining = TRANSCRIPT_MAX_BYTES
+            while line := fh.readline(remaining + 1):
+                remaining -= len(line)
+                if remaining < 0:
+                    raise _Unavailable("the transcript is not a readable file")
+                if not any(needle in line for needle in needles):
                     continue
                 try:
                     obj = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(obj, dict):
                     entries.append(obj)
@@ -456,11 +485,91 @@ def _tool_identity(names: list[str], source_id: str) -> tuple[str, str | None]:
     raise _Unavailable("the tool in the transcript does not match the recorded source")
 
 
-def _show_tool(record: dict, fid: str, root: Path) -> None:
+def _show_pi_tool(entries: list[dict], record: dict, fid: str, root: Path) -> None:
+    from context_audit.ingest import from_pi_event
+
+    path, tuid = record["transcript"], record["tool_use_id"]
+    found = False
+    matched_source = False
+    for entry in entries:
+        message = entry.get("message")
+        if (
+            entry.get("type") != "message"
+            or not isinstance(message, dict)
+            or message.get("role") != "toolResult"
+            or message.get("toolCallId") != tuid
+        ):
+            continue
+        found = True
+        details = message.get("details")
+        name = message.get("toolName")
+        server = details.get("server") if isinstance(details, dict) else None
+        if not isinstance(name, str):
+            continue
+        server = server if isinstance(server, str) else None
+        if source_id_for(name, server) != record.get("source_id"):
+            if server:
+                continue
+            # Protocol errors may have empty details. Use the recorded source ID to
+            # disambiguate an MCP server name inferred from the saved tool name.
+            try:
+                _, server = _tool_identity([name], str(record.get("source_id")))
+            except _Unavailable:
+                continue
+        matched_source = True
+        event = {
+            "tool_use_id": tuid,
+            "tool_name": name,
+            "mcp_server": {"name": server},
+            "content": message.get("content"),
+            "is_error": message.get("isError"),
+        }
+        ing = from_pi_event(event)
+        result = scan_fields(ing.fields, state_root=root, own_tool=ing.tool)
+        match = next((f for f in result.findings if f.finding_id == fid), None)
+        if match is not None:
+            print(f"tool result {escape(tuid)} in {escape(path)}")
+            _print_spans(match, ing.fields)
+            return
+    if not found:
+        raise _Unavailable("the transcript holds no result for this tool-use ID")
+    if record.get("view") == "raw":
+        raise _Unavailable(
+            "pi saved only the text delivered to the model and the finding is in data "
+            "that was not delivered"
+        )
+    if not matched_source:
+        raise _Unavailable("the tool in the transcript does not match the recorded source")
+    raise _Unavailable("the transcript's result does not produce this finding")
+
+
+def _show_tool(record: dict, fid: str, root: Path, records: list[dict] | None = None) -> None:
+    pi = record.get("host") == "pi"
+    parent = record.get("parent_tool_use_id")
+    if pi and parent:
+        for outer in reversed(records or []):
+            if (
+                outer.get("host") == "pi"
+                and outer.get("session") == record.get("session")
+                and outer.get("tool_use_id") == parent
+                and not outer.get("parent_tool_use_id")
+                and outer.get("finding_id")
+                and record.get("digest")
+                and outer.get("digest") == record["digest"]
+            ):
+                try:
+                    _show_tool(outer, outer["finding_id"], root)
+                except Exception:
+                    continue
+                return
+        raise _Unavailable("pi does not save the results of calls made inside a codemode script")
     path, tuid = record.get("transcript"), record.get("tool_use_id")
     if not isinstance(path, str) or not path or not isinstance(tuid, str) or not tuid:
         raise _Unavailable("the record names no transcript or tool-use ID")
-    entries = _transcript_entries(path, tuid)
+    entries = _transcript_entries(path, tuid, pi=pi)
+    if pi:
+        _show_pi_tool(entries, record, fid, root)
+        return
     names, payloads = _tool_call(entries, tuid)
     if not payloads:
         raise _Unavailable("the transcript holds no result for this tool-use ID")
@@ -500,15 +609,16 @@ def cmd_show(args: argparse.Namespace) -> int:
         print(NOT_A_TERMINAL)
         return EXIT_UNAVAILABLE
     root = _open_state()
-    records = [e for e in split_records(state.read_events(root))[0] if e.get("finding_id") == fid]
+    records, _ = split_records(state.read_events(root))
+    matches = [e for e in records if e.get("finding_id") == fid]
     try:
-        if not records:
+        if not matches:
             raise _Unavailable("no finding with this ID is on record")
-        record = records[-1]
+        record = matches[-1]
         if record.get("event") == "scan":
             _show_static(record, fid, args, root)
         elif record.get("event") in TOOL_SURFACES:
-            _show_tool(record, fid, root)
+            _show_tool(record, fid, root, records)
         else:
             raise _Unavailable("the record is of an unknown kind")
     except _Unavailable as e:
@@ -530,6 +640,8 @@ def _parser() -> argparse.ArgumentParser:
         sp.add_argument("--claude-json", type=Path, default=None)
         sp.add_argument("--codex", action="store_true", help="audit Codex sources")
         sp.add_argument("--codex-dir", type=Path, help="audit Codex using this CODEX_HOME")
+        sp.add_argument("--pi", action="store_true", help="audit pi sources")
+        sp.add_argument("--pi-dir", type=Path, help="audit pi using this agent directory")
         sp.add_argument("--project", type=Path, default=None)
         return sp
 
@@ -553,6 +665,9 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.suppress(ValueError, OSError):
                 reconfigure(errors="backslashreplace")
     args = _parser().parse_args(argv)
+    if _host_conflict(args):
+        print("context-audit: choose one of --pi and --codex", file=sys.stderr)
+        return EXIT_USAGE
     try:
         return args.func(args)
     except state.StateError as e:

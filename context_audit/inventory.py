@@ -30,7 +30,15 @@ MAX_DIR_ENTRIES = 10_000  # per directory, counted before any filtering
 DEFAULT_MAX_BYTES = 1_000_000
 
 SKIP_REASONS = frozenset(
-    {"symlink-escape", "not-regular", "too-large", "malformed", "outside-root", "too-many"}
+    {
+        "symlink-escape",
+        "not-regular",
+        "too-large",
+        "malformed",
+        "outside-root",
+        "too-many",
+        "code-not-scanned",  # pi extensions: executable code, listed and counted, never read
+    }
 )
 
 _BODY_SURFACE = {"skill": "skill", "command": "command", "agent": "agent"}
@@ -41,7 +49,8 @@ _BLOCK = re.compile(r"^([|>])([+-]?)\d?$")
 @dataclass(frozen=True)
 class Source:
     source_id: str
-    kind: str  # "skill" | "command" | "agent" | "hook_prompt" | "plugin_file" | "mcp_server"
+    # "skill" | "command" | "agent" | "hook_prompt" | "plugin_file" | "mcp_server" | "extension"
+    kind: str
     name: str  # as found on disk; third-party text
     path: Path | None
     label: str  # "discovered" | "configured"
@@ -57,6 +66,7 @@ class Roots:
     claude_json: Path
     project: Path | None
     codex_dir: Path | None = None
+    pi_dir: Path | None = None
 
 
 def default_roots(project: Path | None) -> Roots:
@@ -459,9 +469,468 @@ def _codex_sources(walk: _Walk, root: Path, project: Path | None) -> None:
         _codex_config(walk, project, Path(".codex", "config.toml"), "codex:project")
 
 
+# --- pi ----------------------------------------------------------------------------------
+#
+# Mirrors pi 1.7.0's discovery (docs/skills.md, prompt-templates.md, packages.md,
+# settings.md "Resources", mcp.md; dist/core/package-manager.js). The same kinds of source
+# as for Claude Code and Codex are listed: skills, commands (pi's prompt templates), MCP
+# servers (counted, never started), and packaged resources. Extensions are executable
+# TypeScript or JavaScript: they are listed as skipped with "code-not-scanned", never
+# read. Themes carry no instructions and are not listed. Instruction files (AGENTS.md,
+# SYSTEM.md, ...) are not listed, as for the other hosts.
+#
+# Where pi narrows what it loads (ignore files, per-package filters in settings, `!`, `+`
+# and `-` entries, globs in a package manifest), this lists more, never less:
+# over-coverage is the safe direction for an audit. Project sources are listed whether or
+# not pi's project trust would load them, as for Claude Code.
+#
+# Trusted roots. Every file is still read by walking from a root with O_NOFOLLOW.
+# - Conventional locations are read from the root that holds them: the agent dir, the
+#   home directory (~/.agents/skills), the project, or a project ancestor.
+# - A path named in the owner's own `<pi_dir>/settings.json` (relative to the agent dir,
+#   `~`, or absolute) is the owner's choice: it is read from its parent directory, so a
+#   symlink at or below the named path is still not followed.
+# - A path named in a project's `.pi/settings.json` is less trusted (it arrives with a
+#   cloned repository): it must lie inside the project, or it is skipped "outside-root".
+# - A path in a package manifest must lie inside the package, or it is skipped
+#   "outside-root" (pi itself does not require this).
+
+PI_MAX_DEPTH = 8  # directory levels below a pi resource root; deeper is "too-many"
+_PI_RESOURCES = (("skills", "skill"), ("prompts", "command"), ("extensions", "extension"))
+_PI_MANIFEST_FIELDS = ("extensions", "skills", "prompts", "themes")  # pi-manifest.js
+_NPM_NAME = re.compile(r"^(@?[^@]+(?:/[^@]+)?)(?:@(.+))?$")  # PackageManager.parseNpmSpec
+_NON_LOCAL = ("git:", "github:", "http:", "https:", "ssh:")  # utils/paths.js isLocalPath
+
+
+def _unique(sources: list[Source]) -> list[Source]:
+    """The first source of each ID: pi locations can overlap (a settings entry naming a
+    conventional directory), and one file is one source."""
+    seen: set[str] = set()
+    out = []
+    for s in sources:
+        if s.source_id not in seen:
+            seen.add(s.source_id)
+            out.append(s)
+    return out
+
+
+def _probe(root: Path, rel: Path) -> str:
+    """What root/rel is, walked without following symlinks: "dir", "file" (anything that
+    is not a directory), "absent", or a skip reason."""
+    try:
+        os.close(_open_dir(root, rel))
+    except (_Absent, FileNotFoundError):
+        return "absent"
+    except _Skip as e:
+        return "file" if e.reason == "not-regular" else e.reason
+    except (OSError, ValueError):
+        return "absent"
+    return "dir"
+
+
+def _pi_children(
+    walk: _Walk, root: Path, rel: Path, kind: str, listed: list[os.DirEntry[str]] | None = None
+) -> tuple[list[Path], list[str]]:
+    """(subdirectories, file names) of root/rel that pi visits: not dot entries and not
+    node_modules. A symlinked directory is followed only when it resolves inside root, as
+    in `_Walk.subdirs`; one that resolves elsewhere is skipped "symlink-escape". A
+    symlinked file is returned as a file name, so reading it records "symlink-escape"."""
+    dirs: list[Path] = []
+    files: list[str] = []
+    for entry in walk.entries(root, rel, kind) if listed is None else listed:
+        if entry.name.startswith(".") or entry.name == "node_modules":
+            continue
+        path = root / rel / entry.name
+        if entry.is_symlink():
+            target = _inside(root, path)
+            if target is not None:
+                dirs.append(target)
+            elif path.is_dir():
+                walk.skip(kind, entry.name, path, "symlink-escape")
+            elif path.exists():
+                files.append(entry.name)
+        elif entry.is_dir(follow_symlinks=False):
+            dirs.append(rel / entry.name)
+        else:
+            files.append(entry.name)
+    return dirs, files
+
+
+def _deeper(walk: _Walk, kind: str, root: Path, rel: Path, depth: int) -> bool:
+    if depth < PI_MAX_DEPTH:
+        return True
+    walk.skip(kind, rel.name, root / rel, "too-many")
+    return False
+
+
+def _pi_skill_tree(walk: _Walk, root: Path, rel: Path, mode: str, depth: int = 0) -> None:
+    """Skills under root/rel as pi's collectSkillEntries finds them: a directory holding
+    SKILL.md is one skill and is not searched further; other directories are searched
+    recursively. A standalone .md file is a skill only directly in a pi skills directory
+    (mode "pi"), or only below the top of an Agent Skills directory (mode "agents")."""
+    listed = walk.entries(root, rel, "skill")
+    marker = next((e for e in listed if e.name == "SKILL.md"), None)
+    if marker is not None and not marker.is_dir(follow_symlinks=False):
+        # Recorded either way (a symlink or non-regular file as skipped), but only a
+        # regular file is pi's skill marker; otherwise the directory is searched on.
+        walk.file("skill", rel.name or root.name, root, rel / "SKILL.md")
+        if marker.is_file(follow_symlinks=False):
+            return
+        listed = [e for e in listed if e is not marker]
+    dirs, files = _pi_children(walk, root, rel, "skill", listed)
+    if (mode == "pi") == (depth == 0):
+        for name in files:
+            if name.endswith(".md"):
+                walk.file("skill", name.removesuffix(".md"), root, rel / name)
+    for sub in dirs:
+        if _deeper(walk, "skill", root, sub, depth):
+            _pi_skill_tree(walk, root, sub, mode, depth + 1)
+
+
+def _pi_prompts(walk: _Walk, root: Path, rel: Path, recursive: bool, depth: int = 0) -> None:
+    """Prompt templates (commands): the .md files of root/rel. A conventional prompts
+    directory loads direct children only (prompt-templates.md); a directory named in
+    settings or a package is searched recursively (collectFiles in package-manager.js)."""
+    dirs, files = _pi_children(walk, root, rel, "command")
+    for name in files:
+        if name.endswith(".md"):
+            walk.file("command", name.removesuffix(".md"), root, rel / name)
+    if recursive:
+        for sub in dirs:
+            if _deeper(walk, "command", root, sub, depth):
+                _pi_prompts(walk, root, sub, True, depth + 1)
+
+
+def _pi_extension(walk: _Walk, name: str, root: Path, rel: Path) -> None:
+    """Record executable extension code as listed but not scanned."""
+    what = _probe(root, rel)
+    if what == "absent":
+        return
+    reason = "code-not-scanned" if what in ("file", "dir") else what
+    walk.skip("extension", name, root / rel, reason)
+
+
+def _inside_rel(base: Path, entry: str) -> Path | None:
+    """base/entry normalized, or None when it leaves base (both relative to one root)."""
+    if "\0" in entry or os.path.isabs(entry):
+        return None
+    full = Path(os.path.normpath(base / entry))
+    if full.parts[:1] == ("..",) or (base.parts and not full.is_relative_to(base)):
+        return None
+    return full
+
+
+def _pi_entry_points(walk: _Walk, root: Path, rel: Path) -> bool:
+    """Record a directory's own extension entry points as resolveExtensionEntries finds
+    them: package.json `pi.extensions`, else index.ts or index.js. False when none."""
+    try:
+        data, skipped = walk.read(root, rel / "package.json")
+    except _Absent:
+        data, skipped = b"", "absent"
+    doc = _json(data) if not skipped else None
+    pi = doc.get("pi") if isinstance(doc, dict) else None
+    listed = pi.get("extensions") if isinstance(pi, dict) else None
+    found = False
+    if isinstance(listed, list) and all(isinstance(x, str) for x in listed):
+        for entry in listed:
+            target = _inside_rel(rel, entry)
+            if target is None:
+                walk.skip("extension", rel.name, None, "outside-root", str(root / rel), entry)
+                found = True
+            elif _probe(root, target) != "absent":
+                _pi_extension(walk, target.name, root, target)
+                found = True
+    if found:
+        return True
+    for index in ("index.ts", "index.js"):
+        if _probe(root, rel / index) != "absent":
+            _pi_extension(walk, rel.name or root.name, root, rel / index)
+            return True
+    return False
+
+
+def _pi_extensions(
+    walk: _Walk, root: Path, rel: Path, everything: bool = False, depth: int = 0
+) -> None:
+    """Extensions in root/rel as collectAutoExtensionEntries finds them: the directory's
+    own entry points, else its .ts and .js files and each subdirectory's entry points.
+    With `everything` (the directory of a manifest glob), every .ts and .js file below."""
+    if not everything and _pi_entry_points(walk, root, rel):
+        return
+    dirs, files = _pi_children(walk, root, rel, "extension")
+    for name in files:
+        if name.endswith((".ts", ".js")):
+            _pi_extension(walk, name, root, rel / name)
+    for sub in dirs:
+        if not everything:
+            _pi_entry_points(walk, root, sub)
+        elif _deeper(walk, "extension", root, sub, depth):
+            _pi_extensions(walk, root, sub, True, depth + 1)
+
+
+def _pi_resource(walk: _Walk, field: str, root: Path, rel: Path, everything: bool = False) -> None:
+    """A skills, prompts or extensions path from settings or a package: a file is one
+    resource (collectFilesFromPaths), a directory is searched as collectResourceFiles does."""
+    kind = dict(_PI_RESOURCES)[field]
+    what = _probe(root, rel)
+    if what == "absent":
+        return
+    if what not in ("dir", "file"):
+        walk.skip(kind, rel.name, root / rel, what)
+    elif field == "extensions":
+        if what == "file":
+            _pi_extension(walk, rel.name, root, rel)
+        else:
+            _pi_extensions(walk, root, rel, everything)
+    elif what == "dir":
+        if field == "skills":
+            _pi_skill_tree(walk, root, rel, "pi")
+        else:
+            _pi_prompts(walk, root, rel, recursive=True)
+    else:
+        name = rel.parent.name if rel.name == "SKILL.md" else rel.name.removesuffix(".md")
+        walk.file(kind, name, root, rel)
+
+
+def _static_prefix(entry: str) -> str:
+    """The directories of a glob before its first wildcard ("./res/*.md" is "./res")."""
+    parts = entry.split("/")
+    for i, part in enumerate(parts):
+        if any(c in part for c in "*?["):
+            return "/".join(parts[:i]) or "."
+    return entry
+
+
+def _pi_package(walk: _Walk, root: Path, prel: Path, local: bool) -> None:
+    """A package's resources: its package.json `pi` manifest when that lists any, else
+    the conventional skills/, prompts/ and extensions/ (collectPackageResources). Filters
+    on the settings entry are ignored: everything the package declares is listed. A local
+    directory with no resources at all is loaded by pi as an extension
+    (resolveLocalExtensionSource)."""
+    name = prel.name or root.name
+    manifest: dict[str, list[str]] = {}
+    try:
+        data, skipped = walk.read(root, prel / "package.json")
+    except _Absent:
+        pass
+    else:
+        path = root / prel / "package.json"
+        doc = _json(data) if not skipped else None
+        if not isinstance(doc, dict):
+            walk.skip("plugin_file", name, path, skipped or "malformed")
+        else:
+            sid = _source_id("plugin_file", str(path))
+            walk.add(Source(sid, "plugin_file", name, path, "discovered", ""))
+            pi = doc.get("pi")
+            if isinstance(pi, dict):
+                for field in _PI_MANIFEST_FIELDS:
+                    value = pi.get(field)
+                    if isinstance(value, list) and all(isinstance(x, str) for x in value):
+                        manifest[field] = value
+    found = bool(manifest)
+    for field, kind in _PI_RESOURCES:
+        if not manifest:
+            found = _probe(root, prel / field) != "absent" or found
+            _pi_resource(walk, field, root, prel / field)
+            continue
+        for entry in manifest.get(field, []):
+            if entry.startswith(("!", "+", "-")):
+                continue  # exclusions and overrides only narrow what other entries name
+            glob = any(c in entry for c in "*?[")
+            target = _inside_rel(prel, _static_prefix(entry) if glob else entry)
+            if target is None:
+                walk.skip(kind, name, None, "outside-root", str(root / prel), entry)
+            else:
+                _pi_resource(walk, field, root, target, everything=glob)
+    if local and not found:
+        _pi_extension(walk, name, root, prel)
+
+
+def _pi_git(source: str) -> tuple[str, str] | None:
+    """(host, path) of a git package source in the common forms utils/git.js parseGitUrl
+    accepts (git:host/path[@ref], git:git@host:path, https://, ssh://, git://), or None
+    when it is not a git source. hosted-git-info's other shorthands are not mirrored."""
+    text = source.strip()
+    # "git:" wraps a source; "git://host/path" is itself a URL and keeps its scheme.
+    prefixed = text.startswith("git:") and not text.startswith("git://")
+    url = text[4:].strip() if prefixed else text
+    if not prefixed and not re.match(r"(?i)^(https?|ssh|git)://", url):
+        return None
+    scp = re.match(r"^git@([^:/]+):(.+)$", url)
+    if scp:
+        host, path = scp.group(1), scp.group(2)
+    elif "://" in url:
+        try:
+            parts = urlsplit(url)
+            host, path = parts.hostname or "", parts.path
+        except ValueError:
+            return "", ""
+    else:
+        host, _, path = url.partition("/")
+    path = path.split("#", 1)[0].lstrip("/").split("@", 1)[0].removesuffix(".git").strip("/")
+    return host, path
+
+
+def _safe_parts(value: str, slash: bool) -> bool:
+    """Whether an npm name or a git host or path names a directory below its install root
+    (buildGitSource's hasUnsafeGitInstallPart, resolveManagedPath)."""
+    if not value or "\0" in value or "\\" in value or value.startswith("/"):
+        return False
+    if not slash and "/" in value:
+        return False
+    return not {"..", "."} & set(value.split("/"))
+
+
+def _pi_path(entry: str, base: Path, project: Path | None) -> tuple[Path, Path] | str:
+    """(root, rel) for a path in a settings file whose directory is `base`, or a skip
+    reason. `project` is set for a project's settings: the path must stay inside it."""
+    if "\0" in entry:
+        return "malformed"
+    text = entry.strip()
+    if text == "~" or text.startswith("~/"):  # utils/paths.js normalizePath
+        text = str(Path.home()) + text[1:]
+    full = Path(os.path.normpath(os.path.join(base, text)))
+    if project is None:
+        return (full.parent, Path(full.name)) if full.name else "malformed"
+    if not full.is_relative_to(project):
+        return "outside-root"
+    return project, full.relative_to(project)
+
+
+def _pi_package_source(
+    walk: _Walk, source: str, root: Path, base: Path, project: Path | None
+) -> None:
+    """One `packages` entry. Installed npm and git packages live in `<dir>/npm/
+    node_modules/<name>` and `<dir>/git/<host>/<path>`, where `<dir>` is the agent dir or
+    the project's .pi (getManagedNpmInstallPath, getGitInstallRoot). A package that is
+    configured but not installed has nothing on disk to list."""
+    text = source.strip()
+    managed: Path | None = None
+    git = _pi_git(text) if text.startswith(_NON_LOCAL) else None
+    if text.startswith("builtin:"):
+        return
+    if text.startswith("npm:"):
+        m = _NPM_NAME.match(text[4:].strip())
+        name = m.group(1) if m else ""
+        if _safe_parts(name, slash=True):
+            managed = Path("npm", "node_modules", name)
+    elif git is not None:
+        host, path = git
+        if _safe_parts(host, slash=False) and _safe_parts(path, slash=True) and "/" in path:
+            managed = Path("git", host, path)
+    else:  # a local path; pi also reads an unparseable remote source as one (parseSource)
+        where = _pi_path(text, root / base, project)
+        if isinstance(where, str):
+            walk.skip("plugin_file", "", None, where, str(root / base), text)
+            return
+        proot, prel = where
+        what = _probe(proot, prel)
+        if what == "file":
+            _pi_extension(walk, prel.name, proot, prel)
+        elif what == "dir":
+            _pi_package(walk, proot, prel, local=True)
+        elif what != "absent":
+            walk.skip("plugin_file", prel.name, proot / prel, what)
+        return
+    if managed is None:
+        walk.skip("plugin_file", "", None, "outside-root", str(root / base), text)
+        return
+    prel = base / managed
+    what = _probe(root, prel)
+    if what == "dir":
+        _pi_package(walk, root, prel, local=False)
+    elif what != "absent":
+        walk.skip("plugin_file", prel.name, root / prel, what)
+
+
+def _pi_settings(walk: _Walk, root: Path, base: Path, project: Path | None) -> None:
+    """The `skills`, `prompts`, `extensions` and `packages` of root/base/settings.json.
+    Paths resolve from the settings file's directory (settings.md "Resources");
+    `project` is set for a project's settings, whose paths must stay inside it."""
+    rel = base / "settings.json"
+    try:
+        data, skipped = walk.read(root, rel)
+    except _Absent:
+        return
+    path = root / rel
+    doc = _json(data) if not skipped else None
+    if not isinstance(doc, dict):
+        walk.skip("plugin_file", "", path, skipped or "malformed")
+        return
+    for field, kind in _PI_RESOURCES:
+        entries = doc.get(field)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            walk.skip(kind, "", path, "malformed", field)
+            continue
+        for i, entry in enumerate(entries):
+            if not isinstance(entry, str):
+                walk.skip(kind, "", path, "malformed", field, str(i))
+                continue
+            if entry.startswith(("!", "+", "-", "builtin:")) or any(c in entry for c in "*?"):
+                continue  # patterns (isPattern) only narrow what the plain entries name
+            where = _pi_path(entry, root / base, project)
+            if isinstance(where, str):
+                walk.skip(kind, "", path, where, field, str(i))
+            else:
+                _pi_resource(walk, field, *where)
+    packages = doc.get("packages")
+    if packages is None:
+        return
+    if not isinstance(packages, list):
+        walk.skip("plugin_file", "", path, "malformed", "packages")
+        return
+    for i, pkg in enumerate(packages):
+        source = pkg.get("source") if isinstance(pkg, dict) else pkg
+        if not isinstance(source, str) or not source.strip():
+            walk.skip("plugin_file", "", path, "malformed", "packages", str(i))
+        else:
+            _pi_package_source(walk, source, root, base, project)
+
+
+def _pi_ancestors(project: Path) -> list[Path]:
+    """The project and its ancestors up to the nearest one holding .git, where pi looks
+    for .agents/skills (collectAncestorAgentsSkillDirs). With no git root pi walks to the
+    filesystem root; this lists only the project then, so that nothing above it (the
+    owner's home, /) is read unasked."""
+    chain = [project, *project.parents]
+    for i, d in enumerate(chain):
+        if (d / ".git").exists():
+            return chain[: i + 1]
+    return [project]
+
+
+def _pi_sources(walk: _Walk, pi_dir: Path, project: Path | None) -> None:
+    home = Path.home()
+    user_agents = os.path.abspath(home / ".agents" / "skills")
+    if home.is_dir():
+        _pi_skill_tree(walk, home, Path(".agents", "skills"), "agents")
+    if pi_dir.is_dir():
+        _pi_skill_tree(walk, pi_dir, Path("skills"), "pi")
+        _pi_prompts(walk, pi_dir, Path("prompts"), recursive=False)
+        _pi_extensions(walk, pi_dir, Path("extensions"))
+        _mcp_file(walk, pi_dir, Path("mcp.json"), "pi:user")
+        _pi_settings(walk, pi_dir, Path(), None)
+    if project is not None and project.is_dir():
+        project = Path(os.path.abspath(project))
+        for d in _pi_ancestors(project):
+            if os.path.abspath(d / ".agents" / "skills") != user_agents:
+                _pi_skill_tree(walk, d, Path(".agents", "skills"), "agents")
+        dot = Path(".pi")
+        _pi_skill_tree(walk, project, dot / "skills", "pi")
+        _pi_prompts(walk, project, dot / "prompts", recursive=False)
+        _pi_extensions(walk, project, dot / "extensions")
+        _mcp_file(walk, project, dot / "mcp.json", "pi:project")
+        _pi_settings(walk, project, dot, project)
+
+
 def enumerate_sources(roots: Roots) -> list[Source]:
     walk = _Walk()
     try:
+        if roots.pi_dir is not None:
+            _pi_sources(walk, roots.pi_dir, roots.project)
+            return _unique(walk.sources)
         if roots.codex_dir is not None:
             _codex_sources(walk, roots.codex_dir, roots.project)
             return walk.sources
@@ -479,7 +948,7 @@ def enumerate_sources(roots: Roots) -> list[Source]:
     except _Full:
         sid = _source_id("plugin_file", "too-many")
         walk.sources.append(Source(sid, "plugin_file", "", None, "discovered", "too-many"))
-    return walk.sources
+    return _unique(walk.sources) if roots.pi_dir is not None else walk.sources
 
 
 def _fold(lines: list[str]) -> str:
