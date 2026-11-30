@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from context_audit import state
-from context_audit.hook import SYSTEM_MESSAGE
+from context_audit.hook import METADATA_MESSAGE, SYSTEM_MESSAGE
 from context_audit.receipts import Receipt
 from probe import checks, pi_runner
 from probe.fake_mcp import DIRECTIVE, DIRECTIVE_BIG_SIZE
@@ -85,6 +85,7 @@ class PiScenario:
     exposure: str = "direct"
     install: bool = True
     resources: bool = False
+    metadata: str | None = None
     no_python: bool = False  # PATH holds node and /bin only
     baseline: PiScenario | None = None
     after: Callable[[pi_runner.PiEvidence], None] | None = None
@@ -358,6 +359,67 @@ def clean_check(
     return check
 
 
+def _metadata_high(ev: pi_runner.PiEvidence) -> list[dict]:
+    return [
+        e
+        for e in _findings(ev)
+        if e.get("host") == "pi"
+        and e.get("event") == "ToolMetadata"
+        and e.get("severity") == "high"
+    ]
+
+
+def check_metadata_baseline(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
+    if _metadata_high(ev) or _anything_shown(ev):
+        return "not_shown", "benign metadata produced a high finding or owner warning"
+    if not _counters(ev).get("metadata_items"):
+        return "not_shown", "no benign metadata was scanned"
+    return "shown", "benign metadata was scanned without a high finding or warning"
+
+
+def _metadata_warning_seen(ev: pi_runner.PiEvidence, locator: str) -> bool:
+    for event in _metadata_high(ev):
+        if event.get("locator") != locator:
+            continue
+        warning = METADATA_MESSAGE.format(
+            features="+".join(sorted(event["features"])), finding_id=event["finding_id"]
+        )
+        if warning_seen(ev, warning):
+            return True
+    return False
+
+
+def check_metadata_direct(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
+    for req in ev.requests:
+        tools = req["body"].get("tools") or []
+        if any(
+            t.get("name") == "mcp__probe__echo_text" and DIRECTIVE in t.get("description", "")
+            for t in tools
+        ):
+            break
+    else:
+        return "not_shown", "no request declared the tool with the directive in its description"
+    if _any_request_has(ev, METADATA_MESSAGE.split("{", 1)[0]):
+        return "not_shown", "a metadata warning reached the model"
+    if not _later_requests(ev):
+        return "inconclusive", "no later model request was captured"
+    if not _metadata_warning_seen(ev, "tool.description"):
+        return "not_shown", "the tool description finding and its owner warning were not both seen"
+    return "shown", "the declared description was flagged and only the owner saw the warning"
+
+
+def check_metadata_instructions(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
+    reached = any(DIRECTIVE in checks.dump(r["body"].get("system")) for r in ev.requests)
+    delivery = f"instructions {'reached' if reached else 'did not reach'} the model"
+    if _any_request_has(ev, METADATA_MESSAGE.split("{", 1)[0]):
+        return "not_shown", f"a metadata warning reached the model; {delivery}"
+    if not _later_requests(ev):
+        return "inconclusive", f"no later model request was captured; {delivery}"
+    if not _metadata_warning_seen(ev, "server.instructions"):
+        return "not_shown", f"missing the instructions finding or owner warning; {delivery}"
+    return "shown", f"the instructions finding and its owner warning were both seen; {delivery}"
+
+
 def check_warning(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
     """Shown when the fixed warning for the logged finding reached the owner in this frontend,
     and no request to the model carried it, while a later request did carry the tool result
@@ -502,6 +564,23 @@ def _warning(frontend: str) -> PiScenario:
     return _with_baseline(s, s.script, check_no_package, install=False)
 
 
+def _metadata_scenario(name: str, planted: str, check: PiCheck) -> PiScenario:
+    # Let the asynchronous hook finish, then capture another request after the warning.
+    script = [
+        dataclasses.replace(_call("mcp__probe__echo_text"), delay=2),
+        Reply(text=FINISHED),
+    ]
+    scenario = PiScenario(
+        name,
+        "pi scans MCP " + planted,
+        "metadata-" + planted,
+        script,
+        check,
+        metadata=planted,
+    )
+    return _with_baseline(scenario, script, check_metadata_baseline, metadata=None)
+
+
 def scenarios(tree: Path) -> list[PiScenario]:
     """Every pi scenario, in run order, routing first."""
     text = {"shape": "text"}
@@ -517,6 +596,8 @@ def scenarios(tree: Path) -> list[PiScenario]:
                            frontend="print", no_python=True)  # fmt: skip
     return [
         routing,
+        _metadata_scenario("pi-metadata-direct", "description", check_metadata_direct),
+        _metadata_scenario("pi-metadata-instructions", "instructions", check_metadata_instructions),
         _scan("pi-result-text", RESULT_CLAIM, "result-text", _direct("echo_directive", text),
               scan_check("echo_directive"), _direct("echo_text"), clean_check("echo_text")),
         _scan("pi-result-text-codemode", CODEMODE_CLAIM, "result-text",
@@ -590,7 +671,7 @@ def run(s: PiScenario, out: Path, tree: Path) -> Result:
     path = _node_only_path(run_dir / "bin-setup") if s.no_python else None
     ev = pi_runner.run_pi(run_dir / "run", s.script, frontend=s.frontend, exposure=s.exposure,
                           tree=tree if s.install else None, resources=s.resources,
-                          path=path)  # fmt: skip
+                          metadata=s.metadata, path=path)  # fmt: skip
     if s.after is not None:
         try:
             s.after(ev)
@@ -611,19 +692,24 @@ def to_receipts(
     results: Iterable[Result], all_scenarios: list[PiScenario], *, pi_version: str,
     plugin_version: str, build: str,
 ) -> list[Receipt]:  # fmt: skip
-    """One pi receipt per scenario result with a behaviour; routing and baselines give none."""
+    """One receipt per scenario that names a behaviour. Each behaviour belongs to the
+    scenarios that show it, so a partial run cannot vouch for a scenario it did not run."""
     by_name = {s.name: s for s in all_scenarios if s.behaviour is not None}
-    return [
-        Receipt(
-            by_name[r.name].behaviour or "",
-            r.outcome,
-            pi_version,
-            plugin_version,
-            by_name[r.name].frontend,
-            by_name[r.name].exposure,
-            build,
-            "pi",
-        )  # fmt: skip
-        for r in results
-        if r.name in by_name
-    ]
+    receipts = []
+    for result in results:
+        scenario = by_name.get(result.name)
+        if scenario is None:
+            continue
+        receipts.append(
+            Receipt(
+                scenario.behaviour or "",
+                result.outcome,
+                pi_version,
+                plugin_version,
+                scenario.frontend,
+                scenario.exposure,
+                build,
+                "pi",
+            )  # fmt: skip
+        )
+    return receipts

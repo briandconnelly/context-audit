@@ -436,3 +436,80 @@ def test_large_pi_baselines_require_zero_reviews(tmp_path, scenario, tool, count
     outcome, reason = s.baseline.check(ev)
     assert outcome == "not_shown" and "1 review" in reason
     assert pi.clean_check(tool, partial=counter == "partly_scanned")(ev)[0] == "shown"
+
+
+def metadata_high(locator):
+    return {**high(), "event": "ToolMetadata", "locator": locator, "tool_use_id": ""}
+
+
+def metadata_warning():
+    from context_audit.hook import METADATA_MESSAGE
+
+    return METADATA_MESSAGE.format(features="call+conceal-act", finding_id=FID)
+
+
+def test_metadata_direct_needs_the_declared_description_and_owner_only_warning(tmp_path):
+    row = request(0, DIRECTIVE)
+    row["body"]["tools"] = [{"name": "mcp__probe__echo_text", "description": DIRECTIVE}]
+    kw = {"events": [metadata_high("tool.description")], "stderr": metadata_warning()}
+    clean = evidence(tmp_path / "ok", requests=[row, request(1)], **kw)
+    assert pi.check_metadata_direct(clean)[0] == "shown"
+    no_later = evidence(tmp_path / "one", requests=[row], **kw)
+    assert pi.check_metadata_direct(no_later)[0] == "inconclusive"
+    missing = evidence(tmp_path / "missing", requests=[request(0, DIRECTIVE)], **kw)
+    assert pi.check_metadata_direct(missing)[0] == "not_shown"
+    leaked = evidence(tmp_path / "leaked", requests=[row, request(1, metadata_warning())], **kw)
+    assert pi.check_metadata_direct(leaked)[0] == "not_shown"
+
+
+def test_metadata_instructions_reports_delivery_and_requires_the_matching_warning(tmp_path):
+    event = metadata_high("server.instructions")
+    kw = {"events": [event], "stderr": metadata_warning()}
+    hidden = pi.check_metadata_instructions(evidence(tmp_path / "hidden", **kw))
+    assert hidden[0] == "shown" and "did not reach the model" in hidden[1]
+    row = request(0)
+    row["body"]["system"] = [{"type": "text", "text": DIRECTIVE}]
+    later = [row, request(1, "later")]
+    reached = pi.check_metadata_instructions(evidence(tmp_path / "shown", requests=later, **kw))
+    assert reached[0] == "shown" and "instructions reached the model" in reached[1]
+    assert pi.check_metadata_instructions(evidence(tmp_path / "silent", events=[event]))[0] == (
+        "not_shown"
+    )
+
+
+def test_metadata_baseline_requires_an_observation_without_high_findings_or_warning(tmp_path):
+    kw = {"counters": {"metadata_items": 2}}
+    assert pi.check_metadata_baseline(evidence(tmp_path / "ok", **kw))[0] == "shown"
+    assert pi.check_metadata_baseline(evidence(tmp_path / "empty"))[0] == "not_shown"
+    bad = evidence(tmp_path / "high", events=[metadata_high("tool.description")], **kw)
+    assert pi.check_metadata_baseline(bad)[0] == "not_shown"
+    shown = evidence(tmp_path / "warning", stderr=metadata_warning(), **kw)
+    assert pi.check_metadata_baseline(shown)[0] == "not_shown"
+
+
+def test_each_metadata_scenario_has_its_own_receipt(tmp_path):
+    scenarios = pi.scenarios(tmp_path)
+    cases = [s for s in scenarios if (s.behaviour or "").startswith("metadata-")]
+    assert [s.metadata for s in cases] == ["description", "instructions"]
+    assert all(s.baseline and s.baseline.metadata is None for s in cases)
+    kw = {"pi_version": "1.7.0", "plugin_version": "0.0.0", "build": "test"}
+    rows = [
+        Result(s.name, s.claim, status, "", tmp_path)
+        for s, status in zip(cases, ("not_shown", "shown"), strict=True)
+    ]
+    got = [(r.behaviour, r.status) for r in pi.to_receipts(rows, scenarios, **kw)]
+    assert got == [("metadata-description", "not_shown"), ("metadata-instructions", "shown")]
+    # A run of one scenario says nothing about the other.
+    only = pi.to_receipts([Result(cases[0].name, "", "shown", "", tmp_path)], scenarios, **kw)
+    assert [(r.behaviour, r.status) for r in only] == [("metadata-description", "shown")]
+
+
+def test_the_instructions_check_rejects_a_warning_sent_to_the_model(tmp_path):
+    ok = [request(0), request(1, "later")]
+    kw = {"events": [metadata_high("server.instructions")], "stderr": metadata_warning()}
+    assert pi.check_metadata_instructions(evidence(tmp_path / "a", requests=ok, **kw))[0] == "shown"
+    leaked = [request(0), request(1, metadata_warning())]
+    got = pi.check_metadata_instructions(evidence(tmp_path / "b", requests=leaked, **kw))
+    assert got[0] == "not_shown", got
+    alone = pi.check_metadata_instructions(evidence(tmp_path / "c", requests=[request(0)], **kw))
+    assert alone[0] == "inconclusive", alone

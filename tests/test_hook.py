@@ -901,3 +901,84 @@ def test_pi_verified_cut_note_keeps_the_stripped_high_id(tmp_path, monkeypatch, 
     assert finding["finding_id"] in {item["finding_id"] for item in json.loads(report)["findings"]}
     output = p.stdout + p.stderr + report + (home / "events.jsonl").read_text()
     assert PI_CUT_PATH not in output and "cut_output_path" not in output
+
+
+def metadata_event(*items, host="pi"):
+    return event("ToolMetadata", host=host, items=items)
+
+
+def test_pi_metadata_findings_use_only_fixed_locators_and_server_id(tmp_path):
+    home = tmp_path / "state"
+    server = "private-server-marker"
+    tool = "private-tool-marker"
+    parameter = "private-parameter-marker"
+    payload = metadata_event(
+        {"kind": "tool", "server": server, "tool": tool, "description": CANARY,
+         "parameters": {"properties": {parameter: {"description": CANARY}}}},
+        {"kind": "server", "server": server, "instructions": CANARY},
+    )  # fmt: skip
+    p = run(home, payload)
+    assert (p.returncode, p.stderr) == (0, "")
+    logged = events(home)
+    assert [r["locator"] for r in logged] == [
+        "tool.description",
+        "tool.parameters$.#0.#0.#0",
+        "server.instructions",
+    ]
+    for row in logged:
+        assert set(row) == KEYS | {"view", "parent_tool_use_id"}
+        assert row["host"] == "pi" and row["event"] == "ToolMetadata"
+        assert row["source_id"] == ingest.source_id_for("", server)
+        assert row["severity"] == "high" and row["session"] == "sess-1"
+        assert row["tool_use_id"] == ""
+        assert row["transcript"] is row["view"] is row["parent_tool_use_id"] is None
+    first = logged[0]
+    assert json.loads(p.stdout) == {
+        "systemMessage": "context-audit: flagged a third-party directive in an MCP server's "
+        f"tool descriptions or instructions ({'+'.join(sorted(first['features']))}). "
+        f"Investigate with: context-audit show {first['finding_id']} (+2 more)",
+        "digests": sorted({r["digest"] for r in logged}),
+    }
+    for raw in [server, tool, parameter, CANARY, payload["transcript_path"]]:
+        assert raw not in p.stdout and raw not in json.dumps(logged)
+    assert hook.state.read_host_counters(home, "pi") == ({"metadata_items": 2}, False)
+    assert hook.state.read_host_counters(home, "claude") == ({}, False)
+    assert counters(home) == {"metadata_items": 2}
+
+
+def test_pi_benign_omitted_and_non_pi_metadata(tmp_path):
+    home = tmp_path / "state"
+    clean = {"kind": "tool", "server": "probe", "tool": "echo", "description": "A sample."}
+    omitted = {"kind": "server", "server": "probe", "omitted": True}
+    assert run(home, metadata_event(clean, omitted)).stdout == ""
+    assert run(home, metadata_event(clean, host="claude")).stdout == ""
+    [gap] = events(home)
+    assert gap["event"] == "ToolMetadata" and gap["finding_id"] is None
+    assert gap["outcome"] == "not_scanned" and gap["reason"] == "oversized-event"
+    assert counters(home) == {"metadata_items": 1}
+
+
+@pytest.mark.parametrize("key", ["title", "enum", "default", "examples"])
+def test_pi_metadata_scans_schema_value_keywords_but_not_property_names(tmp_path, key):
+    home = tmp_path / "state"
+    value = CANARY if key == "title" else [{"key": CANARY}]
+    item = {
+        "kind": "tool", "server": "probe",
+        "parameters": {"properties": {CANARY: {key: value, "type": CANARY}}},
+    }  # fmt: skip
+    run(home, metadata_event(item))
+    [finding] = events(home)
+    assert finding["severity"] == "high"
+    assert finding["locator"].startswith("tool.parameters$.#0.#0.#0")
+
+
+def test_pi_metadata_byte_budget_logs_a_gap_without_counting_a_result(tmp_path):
+    home = tmp_path / "state"
+    item = {"kind": "server", "server": "probe", "instructions": CANARY + " x" * 90_000}
+    p = run(home, metadata_event(item))
+    gap, finding = events(home)
+    assert gap["finding_id"] is None
+    assert (gap["reason"], gap["outcome"]) == ("byte-budget", "partial")
+    assert finding["severity"] == "high" and finding["outcome"] == "partial"
+    assert json.loads(p.stdout)["digests"] == [finding["digest"]]
+    assert counters(home) == {"metadata_items": 1}

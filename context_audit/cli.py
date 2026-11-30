@@ -26,6 +26,7 @@ from context_audit.inventory import (  # noqa: E402
     Source,
     default_roots,
     enumerate_sources,
+    pi_mcp_names,
     read_source,
 )
 from context_audit.receipts import (  # noqa: E402
@@ -40,6 +41,7 @@ from context_audit.report import (  # noqa: E402
     NOTHING_OBSERVED,
     PI_CAPABILITY,
     PI_CAPABILITY_SCOPE,
+    PI_METADATA_SCANNED,
     PI_VERSION_UNKNOWN,
     READ_KINDS,
     TOOL_SURFACES,
@@ -76,6 +78,11 @@ class _Unavailable(Exception):
     """Evidence for a finding cannot be shown; the message says why."""
 
 
+def _default_pi_dir() -> Path:
+    env = os.environ.get("PI_CODING_AGENT_DIR")
+    return Path(env).expanduser() if env else Path.home() / ".pi" / "agent"
+
+
 def _roots(args: argparse.Namespace) -> Roots:
     project = args.project if args.project is not None else Path.cwd()
     base = default_roots(project)
@@ -84,8 +91,7 @@ def _roots(args: argparse.Namespace) -> Roots:
         codex_dir = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     pi_dir = args.pi_dir
     if args.pi and pi_dir is None:
-        env = os.environ.get("PI_CODING_AGENT_DIR")
-        pi_dir = Path(env).expanduser() if env else Path.home() / ".pi" / "agent"
+        pi_dir = _default_pi_dir()
     return Roots(
         args.claude_dir or base.claude_dir,
         args.claude_json or base.claude_json,
@@ -314,7 +320,12 @@ def _print_owner_findings(rep: dict, found: list[tuple[Finding, Source]], log: l
     for e in log:
         fid = e.get("finding_id")
         if isinstance(fid, str):
-            where.setdefault(fid, f"tool result {escape(str(e.get('tool_use_id')))}")
+            label = (
+                "MCP tool metadata"
+                if e["event"] == "ToolMetadata"
+                else (f"tool result {escape(str(e.get('tool_use_id')))}")
+            )
+            where.setdefault(fid, label)
     print(f"Findings: {len(rep['findings'])}")
     for item in rep["findings"]:
         feats = "+".join(item["features"])
@@ -350,7 +361,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"State directory: {escape(str(root))}")
     _print_selftest(results)
     _print_coverage(rep)
-    for message in (NOTHING_OBSERVED, UNATTRIBUTED_OBSERVATIONS):
+    for message in (NOTHING_OBSERVED, UNATTRIBUTED_OBSERVATIONS, PI_METADATA_SCANNED):
         if message in rep["messages"]:
             print(f"  {message}")
     gaps: dict[str, int] = {}
@@ -653,6 +664,25 @@ def _show_tool(record: dict, fid: str, root: Path, records: list[dict] | None = 
     raise _Unavailable("the transcript's result does not produce this finding")
 
 
+def _show_metadata_source(record: dict, args: argparse.Namespace) -> None:
+    roots = _roots(args)
+    for name in pi_mcp_names(roots.pi_dir or _default_pi_dir(), roots.project):
+        if source_id_for("", name) == record.get("source_id"):
+            locator = record.get("locator") or ""
+            kind = "tool metadata"
+            for prefix, label in (
+                ("tool.description", "tool description"),
+                ("tool.parameters", "tool parameter schema"),
+                ("server.instructions", "server instructions"),
+            ):
+                if locator.startswith(prefix):
+                    kind = label
+                    break
+            print(f"MCP server: {escape(name)} ({kind})")
+            return
+    print("MCP server: the server is not in the current configuration")
+
+
 def cmd_show(args: argparse.Namespace) -> int:
     fid = args.finding_id
     if not FINDING_ID.match(fid):
@@ -665,10 +695,15 @@ def cmd_show(args: argparse.Namespace) -> int:
     records, _ = split_records(state.read_events(root))
     matches = [e for e in records if e.get("finding_id") == fid]
     reason = "no finding with this ID is on record"
+    metadata = None
     for attempt, record in enumerate(reversed(matches[-SHOW_MAX_RECORDS:])):
         try:
             if record.get("event") == "scan":
                 _show_static(record, fid, args, root)
+            elif record.get("event") == "ToolMetadata":
+                if attempt == 0:
+                    metadata = record
+                raise _Unavailable("pi does not save MCP tool metadata in its session files")
             elif record.get("event") in TOOL_SURFACES:
                 _show_tool(record, fid, root, records)
             else:
@@ -678,6 +713,8 @@ def cmd_show(args: argparse.Namespace) -> int:
                 reason = str(e)
         else:
             return EXIT_OK
+    if metadata is not None:
+        _show_metadata_source(metadata, args)
     print(f"evidence unavailable: {reason}")
     return EXIT_UNAVAILABLE
 

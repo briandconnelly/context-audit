@@ -1,4 +1,4 @@
-// context-audit for pi: hands MCP-carried tool results to bin/context-audit-hook for scanning.
+// context-audit for pi: hands MCP results and registry metadata to bin/context-audit-hook.
 //
 // Guarantees:
 // - Warn-only: never blocks a tool call, never alters a tool result (tool_result returns nothing).
@@ -17,6 +17,7 @@
 //   warned about again when it announces only those same findings.
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,11 +27,15 @@ const MAX_CHILDREN = 4;
 const MAX_QUEUED = 64;
 const MAX_STDOUT_BYTES = 64 * 1024;
 const MAX_EVENT_BYTES = 3.5 * 1024 * 1024;
+// Each item has its own scan budget. Leave room for startup and state writes within the job deadline.
+const MAX_METADATA_ITEMS = 24;
 const MAX_MESSAGE_CHARS = 500;
 const MAX_DIGESTS = 64;
 const MAX_REMEMBERED = 256;
 const PREFIX = "context-audit: ";
 const NOT_SCANNED = "context-audit: some tool results were not scanned. See: context-audit status";
+const METADATA_NOT_SCANNED =
+  "context-audit: some MCP tool metadata was not scanned. See: context-audit status";
 const NO_PYTHON = "context-audit: not scanning. Python 3.13 or newer was not found on PATH.";
 const HOOK_FAILED = "context-audit: not scanning. The hook could not be run.";
 const COVERED = new Set([
@@ -89,6 +94,12 @@ function nonEmpty(value: unknown): string | null {
   return typeof value === "string" && value !== "" ? value : null;
 }
 
+interface MetadataEntry {
+  key: string;
+  version: { hash: string };
+  text: string;
+}
+
 interface Job {
   input: string;
   deadline: number; // Date.now() by which the observation ends, queued or running
@@ -115,6 +126,17 @@ export function createExtension(options: Options) {
     let missed = 0; // failed or dropped observations this session
     // Parent tool call id -> digests of nested warnings shown this session, oldest first.
     const remembered = new Map<string, Set<string>>();
+    const metadataHashes = new Map<string, MetadataEntry["version"]>();
+    const metadataWarnings = new Set<string>();
+
+    function rememberDigests(known: Set<string>, digests: string[]): void {
+      for (const d of digests) known.add(d);
+      while (known.size > MAX_REMEMBERED) known.delete(known.values().next().value as string);
+    }
+
+    function alreadyShown(known: Set<string> | undefined, digests: string[] | null): boolean {
+      return digests !== null && digests.length > 0 && digests.every((d) => known?.has(d));
+    }
 
     // True when the message was handed to the UI or stderr.
     function show(ctx: any, message: string): boolean {
@@ -130,17 +152,17 @@ export function createExtension(options: Options) {
 
     function remember(parent: string, digests: string[]): void {
       const known = remembered.get(parent) ?? new Set<string>();
-      for (const d of digests) known.add(d);
+      rememberDigests(known, digests);
       remembered.set(parent, known);
       while (remembered.size > MAX_REMEMBERED) {
         remembered.delete(remembered.keys().next().value as string);
       }
     }
 
-    function lost(ctx: any, from: number): void {
+    function lost(ctx: any, from: number, message = NOT_SCANNED): void {
       if (from !== generation) return;
       missed += 1;
-      if (missed === 1) show(ctx, NOT_SCANNED);
+      if (missed === 1) show(ctx, message);
     }
 
     // Resolves to the child's stdout, or null when it failed, timed out or was dropped.
@@ -171,6 +193,8 @@ export function createExtension(options: Options) {
     function stopAll(): void {
       generation += 1;
       remembered.clear();
+      metadataHashes.clear();
+      metadataWarnings.clear();
       for (const job of queue.splice(0)) {
         clearTimeout(job.expire);
         job.resolve(null);
@@ -230,7 +254,7 @@ export function createExtension(options: Options) {
       child.stdin?.end(job.input);
     }
 
-    function base(name: string, event: any, ctx: any, hookEvent: string, server: string | null) {
+    function sessionFields(ctx: any, hookEvent: string) {
       const session = (method: string): string | null => {
         try {
           const value = ctx?.sessionManager?.[method]?.();
@@ -239,11 +263,17 @@ export function createExtension(options: Options) {
           return null;
         }
       };
-      const out: Record<string, unknown> = {
+      return {
         host: "pi",
         hook_event_name: hookEvent,
         session_id: session("getSessionId"),
         transcript_path: session("getSessionFile"),
+      };
+    }
+
+    function base(name: string, event: any, ctx: any, hookEvent: string, server: string | null) {
+      const out: Record<string, unknown> = {
+        ...sessionFields(ctx, hookEvent),
         tool_use_id: typeof event.toolCallId === "string" ? event.toolCallId : null,
         parent_tool_use_id: nonEmpty(event.parentToolCallId),
         tool_name: name,
@@ -303,6 +333,108 @@ export function createExtension(options: Options) {
       }
     });
 
+    function sendMetadata(input: string, batch: MetadataEntry[], ctx: any, from: number): void {
+      const versions = batch.map(({ key, version }) => ({ key, version }));
+      for (const { key, version } of versions) metadataHashes.set(key, version);
+      void run(input, options.resultTimeoutMs).then((stdout) => {
+        if (from !== generation) return;
+        if (failed(stdout)) {
+          for (const { key, version } of versions) {
+            if (metadataHashes.get(key) === version) metadataHashes.delete(key);
+          }
+          lost(ctx, from, METADATA_NOT_SCANNED);
+          return;
+        }
+        const reply = parseObject(stdout);
+        const message = validMessage(reply?.systemMessage);
+        const digests = validDigests(reply?.digests);
+        if (message === null) return;
+        // Announce the same flagged metadata once per session. A result that carries the
+        // same text is still announced: its evidence can be shown, metadata's cannot.
+        if (alreadyShown(metadataWarnings, digests)) return;
+        if (show(ctx, message) && digests !== null) rememberDigests(metadataWarnings, digests);
+      }).catch(() => {});
+    }
+
+    pi.on("before_provider_request", (_event: any, ctx: any) => {
+      try {
+        if (scanning === "off") return undefined;
+        const from = generation;
+        const header = JSON.stringify(sessionFields(ctx, "ToolMetadata")).slice(0, -1) + ',"items":[';
+        const overhead = Buffer.byteLength(header) + 2; // closing brackets
+        const namespaces = new Set<string>();
+        const changed: MetadataEntry[] = [];
+        const present = new Set<string>(); // every identity in the registry now
+
+        function collect(identity: Record<string, string>, fields: Record<string, unknown>): void {
+          const key = JSON.stringify(identity);
+          present.add(key);
+          let text = JSON.stringify({ ...identity, ...fields });
+          const hash = createHash("sha256").update(text).digest("hex");
+          if (metadataHashes.get(key)?.hash === hash) return;
+          if (overhead + Buffer.byteLength(text) > MAX_EVENT_BYTES) {
+            text = JSON.stringify({ ...identity, omitted: true });
+          }
+          changed.push({ key, version: { hash }, text });
+        }
+
+        for (const tool of pi.getAllTools()) {
+          const name = nonEmpty(tool?.name);
+          if (name === null) continue;
+          const namespace = nonEmpty(tool.namespace?.name);
+          const hasNamespace = namespace?.startsWith("mcp__");
+          if (!hasNamespace && !name.startsWith("mcp__")) continue;
+          const server = (hasNamespace
+            ? nonEmpty(tool.namespace?.aliases?.[0]) ?? namespace.slice(5)
+            : name.slice(5).split("__", 1)[0]);
+          if (!server) continue;
+          collect({ kind: "tool", server, tool: name }, {
+            description: typeof tool.description === "string" ? tool.description : "",
+            parameters: tool.parameters ?? null,
+          });
+          if (hasNamespace && !namespaces.has(namespace)) {
+            namespaces.add(namespace);
+            const instructions = tool.namespace.instructions;
+            collect({ kind: "server", server }, {
+              instructions: typeof instructions === "string" ? instructions : "",
+            });
+          }
+        }
+
+        // Remember every identity still registered, however many, so unchanged metadata is
+        // never sent again; forget the ones that left the registry.
+        for (const key of [...metadataHashes.keys()]) {
+          if (!present.has(key)) metadataHashes.delete(key);
+        }
+
+        let batch: MetadataEntry[] = [];
+        let size = overhead;
+        for (const entry of changed) {
+          const bytes = Buffer.byteLength(entry.text);
+          if (overhead + bytes > MAX_EVENT_BYTES) {
+            lost(ctx, from, METADATA_NOT_SCANNED);
+            continue;
+          }
+          if (
+            batch.length >= MAX_METADATA_ITEMS ||
+            size + bytes + Number(batch.length > 0) > MAX_EVENT_BYTES
+          ) {
+            sendMetadata(header + batch.map((item) => item.text).join(",") + "]}", batch, ctx, from);
+            batch = [];
+            size = overhead;
+          }
+          size += bytes + Number(batch.length > 0);
+          batch.push(entry);
+        }
+        if (batch.length) {
+          sendMetadata(header + batch.map((item) => item.text).join(",") + "]}", batch, ctx, from);
+        }
+      } catch {
+        // Fail open. The request is never transformed or held for a hook reply.
+      }
+      return undefined;
+    });
+
     pi.on("tool_call", (event: any, ctx: any) => {
       try {
         const name = event?.toolName;
@@ -354,14 +486,7 @@ export function createExtension(options: Options) {
         const message = validMessage(reply?.systemMessage);
         if (message === null) return undefined;
         const digests = validDigests(reply?.digests);
-        if (
-          nested !== undefined &&
-          digests !== null &&
-          digests.length > 0 &&
-          digests.every((d) => nested.has(d))
-        ) {
-          return undefined;
-        }
+        if (alreadyShown(nested, digests)) return undefined;
         if (show(ctx, message) && parent !== null && digests !== null) remember(parent, digests);
       } catch {
         // Fail open.

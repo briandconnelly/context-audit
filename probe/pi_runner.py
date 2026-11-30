@@ -127,6 +127,7 @@ def make_agent(
     tree: Path | None,
     resources: bool,
     state: Path,
+    metadata: str | None = None,
 ) -> str | None:
     """Write a fresh agent directory and install ``tree`` as a pi package; an error, or None."""
     agent.mkdir(parents=True)
@@ -136,6 +137,8 @@ def make_agent(
     settings = {"defaultProvider": "probe", "defaultModel": "probe-model"}
     (agent / "settings.json").write_text(json.dumps(settings))
     args = ["-I", str(SERVER), "--counter", str(counter), *(["--resources"] if resources else [])]
+    if metadata is not None:
+        args.extend(("--metadata", metadata))
     server = {"command": sys.executable, "args": args, "exposure": exposure}
     (agent / "mcp.json").write_text(json.dumps({"mcpServers": {"probe": server}}))
     if tree is None:
@@ -264,6 +267,7 @@ def run_pi(
     exposure: str,
     tree: Path | None,
     resources: bool = False,
+    metadata: str | None = None,
     path: str | None = None,
     timeout: float = 120,
 ) -> PiEvidence:
@@ -279,7 +283,7 @@ def run_pi(
     extra = {"PATH": path} if path is not None else {}
     with Stub(list(script), run_dir / "requests.jsonl") as stub:
         error = make_agent(box, agent, stub.url, exposure=exposure, counter=counter, tree=tree,
-                           resources=resources, state=state)  # fmt: skip
+                           resources=resources, state=state, metadata=metadata)  # fmt: skip
         env = _env(agent, state, extra)
         argv = [pi_launcher(), "--offline", "--model", MODEL]
         raw, rpc = b"", []

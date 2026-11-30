@@ -24,10 +24,10 @@ The hook's on-screen warning names the command as `context-audit show …`, so i
 Without that, run the plugin's launcher by its full path instead: `sh <plugin>/bin/context-audit show …`.
 The installed command is a copy: after a plugin update, run the install again, or `show` may run older detectors than the hook and report that the result "does not produce this finding".
 State lives in `$CONTEXT_AUDIT_HOME`, else `$XDG_STATE_HOME/context-audit`, else `~/.local/state/context-audit`.
-Hosts share this directory. In `counters.json`, the existing top-level counters are totals across hosts. The `by_host` object holds the same counter names per host (`claude`, `codex`, or `pi`), with `nested_results` scoped to pi. Missing counters read as zero in reports. Any positive difference between a total and the sum across hosts is unattributed.
+Hosts share this directory. In `counters.json`, the existing top-level counters are totals across hosts. The `by_host` object holds the same counter names per host (`claude`, `codex`, or `pi`), with `nested_results` and `metadata_items` scoped to pi. Missing counters read as zero in reports. Any positive difference between a total and the sum across hosts is unattributed.
 Each hook record in `events.jsonl` carries one of those host names, or `null` if an unreadable event could not be attributed. Older records may lack the field. Existing pi records already name pi, and remain visible under `--pi`.
 Static scan records share the log for evidence lookup and are outside hook observations.
-For each result the hook appends its gap and finding records before updating the counters, under one writer lock. If the process is killed during the append, a partial line may remain. If it is killed after the append and before the counter update, records can survive without their counts. The log still trims its oldest records at the size cap.
+For each result or metadata batch the hook appends its gap and finding records before updating the counters, under one writer lock. If the process is killed during the append, a partial line may remain. If it is killed after the append and before the counter update, records can survive without their counts. The log still trims its oldest records at the size cap.
 
 ## Commands
 
@@ -35,7 +35,7 @@ For each result the hook appends its gap and finding records before updating the
 | --- | --- | --- |
 | `context-audit inventory` | Lists third-party sources on disk, one per line: kind, name, how it was found, and why it was skipped if it was. | 0 |
 | `context-audit selftest` | Runs the canaries and controls through each entry point (`hook`, `scan`). | 0 passed, 3 failed |
-| `context-audit scan` | Runs the self-test, then scans the inventory, and prints the self-test, capability, observation, findings, and fixed messages. `--json` prints only the closed report that the audit skill reads. | 3 the self-test failed, even with a high finding; else 1 a high finding in the report, on disk or logged from a tool result; else 0 |
+| `context-audit scan` | Runs the self-test, then scans the inventory, and prints the self-test, capability, observation, findings, and fixed messages. `--json` prints only the closed report that the audit skill reads. | 3 the self-test failed, even with a high finding; else 1 a high finding in the report, on disk or logged by the hook; else 0 |
 | `context-audit status` | Prints the state directory, the self-test, capability, observation counts, gap records by reason, and the count and IDs of logged high findings. | 0 |
 | `context-audit show FINDING_ID` | Prints the evidence for a finding, with control characters escaped, only when its output is a terminal. | 0 shown, 2 not a finding ID, 4 evidence unavailable or output not a terminal |
 
@@ -88,6 +88,7 @@ pi does not save the results of calls made inside a `codemode` script, so a find
 For a cut result, `show` first tries to reproduce the recorded finding from the saved text as delivered, then retries with the exact trailing note removed if it matches the path in the saved pi details.
 pi also saves only the text delivered to the model, so a finding in raw data pi held but did not deliver cannot be reproduced.
 Count that as its own verdict when you triage.
+pi session files do not contain MCP registry metadata. For a metadata finding, `show --pi` looks up the server in the current user and project `mcp.json` files. When it finds a match, it prints the escaped server name and the kind of text. It then reports that the evidence is unavailable and exits 4.
 For a finding in a project file, run `show` from the directory where the audit ran or pass the same `--project` used at scan time. Use the same host options when looking up an on-disk finding.
 `show` prints evidence only when its output is a terminal; piped or redirected, it prints `evidence unavailable:` and exits 4.
 
@@ -126,7 +127,7 @@ Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventor
   It also reads the skills and prompt templates that `settings.json` names, directly or through a package it lists, whether the package is a local path or one pi installed from npm or git.
   A path in a project's `.pi/settings.json` must stay inside the project, or it is skipped as `outside-root`.
   A directory more than eight levels below a skills, prompts, or extensions directory is skipped as `too-many`.
-  MCP servers in `mcp.json` are counted but not started, so their tool descriptions are not scanned.
+  The static scan counts MCP servers in `mcp.json` and leaves them stopped. It has no tool descriptions to scan.
   Extensions are code, not text handed to the model: each is listed and counted as skipped with the reason `code-not-scanned`.
   Project sources are read whether or not pi's project trust would load them, and instruction files such as `AGENTS.md` are not read, as for the other hosts.
 - **During a session**, the extension watches the results of MCP tools (names starting `mcp__`), of pi's `codemode` tool, of `tool_search`, and of the MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource`).
@@ -137,11 +138,16 @@ Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventor
   With pi's default "codemode" exposure, MCP calls made inside a script fire their own events and are scanned too, whether or not the script passes their results on to the model.
   They are counted under `nested_results`, an observation count reported for pi only, and not under calls requested or results delivered; pi does not save their results.
   When a script passes flagged text on, the `codemode` result is flagged too, and the warning already shown for the call inside the script is not shown a second time.
+  Before each provider request, the extension reads the MCP tool registry and submits new or changed tool descriptions, parameter-schema descriptions, titles and string values in enums, defaults and examples, and full server instructions.
+  Schema locators use ordinal positions for object members and array indexes. Schema property names are excluded from the text and locators.
+  The scan covers registry text as it appears, including text the model may never receive. Deferred tools may remain unloaded, codemode may never print a description, and pi uses at most the first line of a server's instructions in its system prompt for servers with deferred or codemode tools. A server's metadata becomes eligible when its tools appear in the registry.
+  Metadata scans run in the background on the same bounded hook queue as results. Oversized items leave a gap, and a dropped batch can be retried before a later request.
+  The owner warning says “flagged a third-party directive in an MCP server's tool descriptions or instructions” and includes a finding ID when the finding was retained.
   A warning is for the owner only: it appears on screen in the interactive terminal and on standard error in print and JSON modes, and nothing is sent to the model.
   A scan that has not finished within five seconds of the result arriving is abandoned so the result is not held up, as is one that arrives while 64 others are waiting; the first time this happens in a session the extension says that some tool results were not scanned.
   If no Python 3.13 or newer is on `PATH`, or the hook cannot be run at all, the extension says so once and scans nothing in that session.
 - pi capability entries come from pi probe receipts (see Capability below); each names a pi frontend (`tui`, `rpc`, `print`, or `json`) and MCP exposure (`codemode`, `deferred`, or `direct`) in place of Claude Code's frontend and permission mode, so a pi entry has the keys `behaviour`, `status`, `frontend` and `exposure`; an entry with no matching receipt is `unverified` with `none` for both frontend and exposure.
-  pi's behaviours are its own list: `result-text`, `result-structured`, `result-split`, `result-large-in-budget`, `result-over-budget`, `error`, `resource-read` (a `read_mcp_resource` result), `owner-warning` (the warning reached you in that frontend and was in no request to the model), `transcript-readback` (`show --pi` printed the finding from pi's session file), and `no-python-notice`.
+  pi's behaviours are its own list: `result-text`, `result-structured`, `result-split`, `result-large-in-budget`, `result-over-budget`, `error`, `resource-read` (a `read_mcp_resource` result), `owner-warning` (the warning reached you in that frontend and was in no request to the model), `transcript-readback` (`show --pi` printed the finding from pi's session file), `no-python-notice`, `metadata-description` (a directive in a tool description the model received was flagged) and `metadata-instructions` (a directive in a server's instructions was flagged). Each has its own probe scenario and its own receipt.
   Claude Code's `direct-message` and `notification` are not on it: pi has no model note and no hook terminal sequence.
   With no matching pi receipt, every entry is `unverified` and the report says so.
 
@@ -155,9 +161,11 @@ Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventor
   `receipts.json` holds receipts for both hosts. Each record has `host` (`claude` or `pi`), `behaviour`, `status`, `host_version`, `plugin_version`, `frontend`, `build`, and the host's mode key: `permission_mode` for Claude Code, `exposure` for pi. A record written before receipts named a host has exactly `behaviour`, `status`, `claude_version`, `plugin_version`, `frontend`, `permission_mode` and `build`, and reads as a Claude Code receipt; a record with any other set of keys is ignored.
 - **Observation**, as counts: calls requested, results delivered to the hook, and results fully, partly, and not scanned.
   `status` and `scan` show hook counts, gaps and logged findings for the selected host (Claude Code by default, Codex with `--codex`, pi with `--pi`). In the closed report, `observation.gap_records` counts the selected host's gap records still in the log. The trim indicator and malformed-record count describe the shared log.
-  For pi, results of calls made inside a `codemode` script are counted separately as `nested_results`.
+  For pi, results of calls made inside a `codemode` script are counted as `nested_results`, and tool and server items scanned from the MCP registry are counted as `metadata_items`. The latter is independent of call, result and result-scan counts.
+  When `metadata_items` is positive, the report says “During pi sessions, MCP tool descriptions and server instructions were scanned as they appeared, including text that may not have reached the model.”
+  Logged metadata findings have `surface: "tool_metadata"` and `kind: "tool_result"` in the closed report. Their `source` is an opaque server ID.
   A fixed message appears when there are counts or hook records that predate host tracking or could not be attributed. Those observations are excluded from the selected host's report.
-  The total number of tool results is unknown. The fixed “Nothing observed” message means no tool calls were counted for the selected host. A finding can still be on record.
+  The total number of tool results is unknown. The fixed “Nothing observed” message means there were no counted tool calls, delivered results, nested results or metadata items for the selected host. A finding can still be on record.
 
 What the probe showed, for Claude Code 2.1.330 and plugin 0.0.0, is in [the probe observations](https://github.com/briandconnelly/context-audit/blob/dev/docs/research/2026-11-22-probe-observations.md) under "Packaged hooks".
 In short: text, structured, and split results and tool errors reach the hook and are scanned; a 140,000-character result was fully scanned, but its filler was chosen to fit the time budget, so that receipt says nothing about large results of other text; and a result over the byte budget is partly scanned and logged as a gap; the on-screen message was seen on a terminal in the default permission mode; and `show` read a result back from the transcript.

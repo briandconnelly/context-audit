@@ -129,7 +129,7 @@ The second opinion is advisory: it appears next to the scanner's results and nev
 It's a tripwire, not a guard.
 
 - **It can be evaded.** Rewording gets past it; it's not a defence against a determined attacker.
-- **It covers some sources, not all.** It doesn't scan MCP tool descriptions, web fetches, file reads, or a skill's supporting files.
+- **It covers some sources, not all.** The pi extension scans MCP tool descriptions and server instructions during sessions. Web fetches, file reads, and a skill's supporting files are outside coverage.
 - **It's English-first.** Instructions in other languages are mostly missed.
 - **It misses some, and flags some harmless text.** On three test sets of hidden instructions, each written by a different author, it flagged between 55% and 88% as high.
 

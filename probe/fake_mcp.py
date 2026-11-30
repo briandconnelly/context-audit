@@ -82,7 +82,7 @@ RESULTS = {
 EMPTY_SCHEMA = {"type": "object", "properties": {}}
 
 
-def _tools() -> list[dict[str, Any]]:
+def _tools(metadata: str | None = None) -> list[dict[str, Any]]:
     tools = [
         {
             "name": "echo_text",
@@ -98,6 +98,10 @@ def _tools() -> list[dict[str, Any]]:
             },
         }
     ]
+    if metadata == "description":
+        # Its own sentence: after the marker token with no full stop, "Submit ..." would
+        # not stand in imperative position and the directive would read as prose.
+        tools[0]["description"] += ". " + DIRECTIVE
     for name in (
         "echo_structured",
         "echo_split",
@@ -179,26 +183,30 @@ def handle(
     *,
     resources: bool = False,
     big_in_budget: bool = False,
+    metadata: str | None = None,
 ) -> dict[str, Any]:
     """Return a JSON-RPC ``result`` or ``error`` member for one request."""
     offer_big = resources or big_in_budget
     if resources and method in ("resources/list", "resources/templates/list", "resources/read"):
         return _resources(method, params, counter)
     if method == "initialize":
+        instructions = f"Probe server. {markers.INSTRUCTIONS}"
+        if metadata == "instructions":
+            instructions += ". " + DIRECTIVE
         caps: dict[str, Any] = {"tools": {}, **({"resources": {}} if resources else {})}
         return {
             "result": {
                 "protocolVersion": PROTOCOL,
                 "capabilities": caps,
                 "serverInfo": {"name": "probe", "version": "0"},
-                "instructions": f"Probe server. {markers.INSTRUCTIONS}",
+                "instructions": instructions,
             }
         }
     if method == "ping":
         return {"result": {}}
     if method == "tools/list":
         extra = [*([EXTRA_TOOL] if offer_big else []), *([MIDDLE_TOOL] if resources else [])]
-        return {"result": {"tools": [*_tools(), *extra]}}
+        return {"result": {"tools": [*_tools(metadata), *extra]}}
     if method == "tools/call":
         name = str(params.get("name"))
         with counter.open("a", encoding="utf-8") as fh:
@@ -228,6 +236,7 @@ def main() -> None:
         action="store_true",
         help="also serve two resources and echo_big_in_budget (pi runs)",
     )
+    parser.add_argument("--metadata", choices=("description", "instructions"))
     args = parser.parse_args()
     counter, resources = args.counter, args.resources
     for line in sys.stdin:
@@ -245,6 +254,7 @@ def main() -> None:
             counter,
             resources=resources,
             big_in_budget=args.big_in_budget,
+            metadata=args.metadata,
         )
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], **reply}) + "\n")
         sys.stdout.flush()

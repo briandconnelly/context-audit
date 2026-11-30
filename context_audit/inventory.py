@@ -953,6 +953,18 @@ def _pi_sources(walk: _Walk, pi_dir: Path, project: Path | None) -> None:
         _pi_settings(walk, project, dot, project)
 
 
+def pi_mcp_names(pi_dir: Path, project: Path | None) -> list[str]:
+    """Names from the two pi MCP configuration files, for terminal readback."""
+    walk = _Walk()
+    try:
+        _mcp_file(walk, pi_dir, Path("mcp.json"), "pi:user")
+        if project is not None:
+            _mcp_file(walk, project, Path(".pi", "mcp.json"), "pi:project")
+    except _Full:
+        pass
+    return [source.name for source in walk.sources if source.name]
+
+
 def enumerate_sources(roots: Roots) -> list[Source]:
     walk = _Walk()
     try:

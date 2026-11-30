@@ -132,3 +132,19 @@ def test_failed_selftest_voids_claims(tmp_path):
     assert rep["selftest"][1] == {"entry": "scan", "passed": False, "missed": 1, "flagged": 0}
     ok = build(tmp_path / "b", roots_with_skill(tmp_path / "b", "s", "Hello."))
     assert ok["voided"] == [] and report.VOIDED_MESSAGE not in ok["messages"]
+
+
+def test_metadata_finding_uses_a_closed_pi_surface():
+    row = {
+        "event": "ToolMetadata", "host": "pi", "finding_id": "f-0123456789ab",
+        "source_id": "src-0123abcd", "features": ["act"], "severity": "high",
+        "locator": "tool.parameters$.#0",
+    }  # fmt: skip
+    assert report.well_formed(row)
+    assert report.log_finding(row) == {
+        "source": "src-0123abcd", "finding_id": "f-0123456789ab", "surface": "tool_metadata",
+        "kind": "tool_result", "features": ["act"], "severity": "high",
+    }  # fmt: skip
+    for other in ("claude", "codex", None):
+        assert not report.well_formed({**row, "host": other})
+        assert report.log_finding({**row, "host": other}) is None
