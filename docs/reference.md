@@ -24,6 +24,10 @@ The hook's on-screen warning names the command as `context-audit show …`, so i
 Without that, run the plugin's launcher by its full path instead: `sh <plugin>/bin/context-audit show …`.
 The installed command is a copy: after a plugin update, run the install again, or `show` may run older detectors than the hook and report that the result "does not produce this finding".
 State lives in `$CONTEXT_AUDIT_HOME`, else `$XDG_STATE_HOME/context-audit`, else `~/.local/state/context-audit`.
+Hosts share this directory. In `counters.json`, the existing top-level counters are totals across hosts. The `by_host` object holds the same counter names per host (`claude`, `codex`, or `pi`), with `nested_results` scoped to pi. Missing counters read as zero in reports. Any positive difference between a total and the sum across hosts is unattributed.
+Each hook record in `events.jsonl` carries one of those host names, or `null` if an unreadable event could not be attributed. Older records may lack the field. Existing pi records already name pi, and remain visible under `--pi`.
+Static scan records share the log for evidence lookup and are outside hook observations.
+For each result the hook appends its gap and finding records before updating the counters, under one writer lock. If the process is killed during the append, a partial line may remain. If it is killed after the append and before the counter update, records can survive without their counts. The log still trims its oldest records at the size cap.
 
 ## Commands
 
@@ -66,7 +70,7 @@ To investigate, run the command from the message in a separate terminal:
 context-audit show f-ea9c3929ce9a
 ```
 
-For a tool result, `show` reads the result back from the session's own transcript.
+For a tool result, `show` looks up the ID across hosts and reads the result back from the session's own transcript.
 For a skill or other file, it re-reads the file.
 It prints one line per matched span, the span between `>>>` and `<<<` with up to 80 characters of context on either side, for example:
 
@@ -94,7 +98,7 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
 - **On disk**, the audit reads `SKILL.md` files under `~/.agents/skills`, `$CODEX_HOME/skills`, the selected project's `.agents/skills`, and versions under `$CODEX_HOME/plugins/cache`. Cached versions can include disabled plugins. The project defaults to the current directory. Pass `--project` to audit a different directory.
 - The audit inventories MCP servers from user and project `config.toml` and cached plugins' `.mcp.json`. It counts cached plugin manifests. It does not resolve Codex's effective configuration, search parent projects, or scan custom skill paths, agent definitions, or supporting skill files.
 - **During a session**, the trusted hooks count MCP calls in `PreToolUse` and scan text and structured content from `PostToolUse`. MCP error results delivered as `PostToolUse` are scanned along with successful results.
-- Runtime observation counts and findings use the same state directory on every host. Codex capability entries remain `unverified`. Evidence lookup needs a saved rollout with enough of the original result to reproduce the finding.
+- Codex hook events carry a `turn_id` and are attributed to Codex. Codex capability entries remain `unverified`. Evidence lookup needs a saved rollout with enough of the original result to reproduce the finding.
 
 ### Claude Code
 
@@ -145,8 +149,10 @@ Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventor
   Receipts are written by the development probe (`CONTEXT_AUDIT_HOME=<state dir> uv run python -m probe --receipts`, with `--host pi` for pi); a fresh install has none, so every behaviour reads `unverified`.
   `receipts.json` holds receipts for both hosts. Each record has `host` (`claude` or `pi`), `behaviour`, `status`, `host_version`, `plugin_version`, `frontend`, `build`, and the host's mode key: `permission_mode` for Claude Code, `exposure` for pi. A record written before receipts named a host has exactly `behaviour`, `status`, `claude_version`, `plugin_version`, `frontend`, `permission_mode` and `build`, and reads as a Claude Code receipt; a record with any other set of keys is ignored.
 - **Observation**, as counts: calls requested, results delivered to the hook, and results fully, partly, and not scanned.
+  `status` and `scan` show hook counts, gaps and logged findings for the selected host (Claude Code by default, Codex with `--codex`, pi with `--pi`). In the closed report, `observation.gap_records` counts the selected host's gap records still in the log. The trim indicator and malformed-record count describe the shared log.
   For pi, results of calls made inside a `codemode` script are counted separately as `nested_results`.
-  The total number of tool results is unknown, and zero events means nothing was observed, not that anything is clean.
+  A fixed message appears when there are counts or hook records that predate host tracking or could not be attributed. Those observations are excluded from the selected host's report.
+  The total number of tool results is unknown. The fixed “Nothing observed” message means no tool calls were counted for the selected host. A finding can still be on record.
 
 What the probe showed, for Claude Code 2.1.330 and plugin 0.0.0, is in [the probe observations](https://github.com/briandconnelly/context-audit/blob/dev/docs/research/2026-11-22-probe-observations.md) under "Packaged hooks".
 In short: text, structured, and split results and tool errors reach the hook and are scanned; a 140,000-character result was fully scanned, but its filler was chosen to fit the time budget, so that receipt says nothing about large results of other text; and a result over the byte budget is partly scanned and logged as a gap; the on-screen message was seen on a terminal in the default permission mode; and `show` read a result back from the transcript.

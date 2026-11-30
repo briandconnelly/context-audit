@@ -141,6 +141,7 @@ def test_hook_launcher_runs_the_real_hook(tmp_path):
     assert json.loads((home / "counters.json").read_text()) == {
         "results_delivered": 1,
         "fully_scanned": 1,
+        "by_host": {"claude": {"results_delivered": 1, "fully_scanned": 1}},
     }
 
 

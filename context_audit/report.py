@@ -17,7 +17,7 @@ from context_audit.features import FEATURES
 from context_audit.inventory import SKIP_REASONS, Source
 from context_audit.rules import Finding
 from context_audit.selftest import SelfTest
-from context_audit.state import COUNTER_NAMES
+from context_audit.state import COUNTER_NAMES, HOSTS
 
 NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}")  # used with fullmatch
 FINDING_ID = re.compile(r"^f-[0-9a-f]{12}$")
@@ -64,15 +64,16 @@ CAPABILITY_SCOPE = (
     "it is unverified for every other way of running Claude Code."
 )
 CODEX_CAPABILITY = (
-    "Codex hook capabilities have no probe receipt. Observation counts use shared state."
+    "Codex hook capabilities have no probe receipt. Observation counts are for the selected host."
 )
 PI_CAPABILITY = (
     "No pi probe receipt matches the installed pi, this plugin's version and this build, "
-    "so every pi capability is unverified. Observation counts use shared state."
+    "so every pi capability is unverified. Observation counts are for the selected host."
 )
 PI_CAPABILITY_SCOPE = (
     "A pi capability is shown only for the frontend and MCP exposure listed with it; "
-    "it is unverified for every other way of running pi. Observation counts use shared state."
+    "it is unverified for every other way of running pi. "
+    "Observation counts are for the selected host."
 )
 VERSION_UNKNOWN = "The installed Claude Code version is unknown, so no receipt can match."
 PI_VERSION_UNKNOWN = "The installed pi version is unknown, so no receipt can match."
@@ -85,7 +86,13 @@ TOTAL_UNKNOWN = (
     "The total number of tool results is unknown: a hook that never ran leaves no record, "
     "and a requested call with no result may have been denied, cancelled, or lost."
 )
-NOTHING_OBSERVED = "Nothing observed: no tool call has reached the hooks. This is not 'clean'."
+NOTHING_OBSERVED = (
+    "Nothing observed: no tool calls were counted for the selected host. This is not 'clean'."
+)
+UNATTRIBUTED_OBSERVATIONS = (
+    "Some observations predate host tracking or could not be attributed to a host. "
+    "They are excluded from the selected host's observations."
+)
 MCP_NOT_LISTED = (
     "MCP servers are counted but not started, so their tool descriptions were not scanned."
 )
@@ -115,7 +122,7 @@ FIXED_MESSAGES = frozenset(
      VOIDED_MESSAGE, TOTAL_UNKNOWN, NOTHING_OBSERVED, MCP_NOT_LISTED, LOG_TRIMMED, NAMES_NOTE,
      INVESTIGATE, CAPABILITY_SCOPE, CODEX_CAPABILITY, PI_CAPABILITY, VERSION_UNKNOWN,
      PI_CAPABILITY_SCOPE, PI_VERSION_UNKNOWN,
-     NOT_FULLY_SCANNED}
+     NOT_FULLY_SCANNED, UNATTRIBUTED_OBSERVATIONS}
 )  # fmt: skip
 
 
@@ -181,6 +188,8 @@ def well_formed(record: object) -> bool:
         return False
     if any(not isinstance(record.get(k), (str, type(None))) for k in _RECORD_STR_KEYS):
         return False
+    if record.get("host") not in (None, *HOSTS):
+        return False
     features = record.get("features")
     if features is not None and not (
         isinstance(features, list) and all(isinstance(x, str) for x in features)
@@ -217,6 +226,10 @@ def source_counts(sources: Iterable[Source], outcomes: Mapping[str, str] | None 
             outcome = "complete" if outcomes is None else outcomes.get(s.source_id, "unreadable")
             counts[SCAN_OUTCOMES.get(outcome, "unreadable")] += 1
     return counts
+
+
+def is_gap(record: Mapping) -> bool:
+    return record.get("finding_id") is None and isinstance(record.get("reason"), str)
 
 
 def log_finding(record: Mapping) -> dict | None:
@@ -258,6 +271,7 @@ def model_report(
     malformed: int = 0,
     second_opinion: list[tuple[Source, str]] | None = None,
     decider_unusable: bool = False,
+    unattributed: bool = False,
 ) -> dict:
     voided = [t.entry for t in selftest if not t.passed]
     items: list[dict] = []
@@ -283,6 +297,7 @@ def model_report(
             items.append(item)
     items.sort(key=lambda i: (SEVERITIES.index(i["severity"]), i["finding_id"]))
     obs = observation(counters, malformed, pi=pi)
+    obs["gap_records"] = sum(is_gap(record) for record in log_records)
     counts = source_counts(sources, outcomes)
     messages = []
     if voided:
@@ -303,6 +318,8 @@ def model_report(
     seen_any = obs["calls_requested"] or obs["results_delivered"] or obs.get("nested_results")
     if not seen_any:
         messages.append(NOTHING_OBSERVED)
+    if unattributed:
+        messages.append(UNATTRIBUTED_OBSERVATIONS)
     if counts["partly_scanned"] or counts["unreadable"]:
         messages.append(NOT_FULLY_SCANNED)
     if counts["mcp_servers_not_listed"]:

@@ -49,7 +49,7 @@ SYSTEM_MESSAGE = (
 # When the finding could not be recorded, `show` would find nothing, so it is not named.
 SYSTEM_MESSAGE_UNRECORDED = (
     "context-audit: flagged a third-party directive in a tool result ({features}). "
-    "The state directory is unusable, so the evidence was not recorded. "
+    "The evidence was not recorded or retained. "
     "See: context-audit status"
 )
 MODEL_NOTE = (
@@ -94,18 +94,27 @@ UNREADABLE_MESSAGE = (
 )
 
 
-def _count_result(root: Path, base: dict, outcome: str) -> None:
-    if base.get("parent_tool_use_id"):
-        _try(state.bump, root, nested_results=1)
-    else:
-        _try(state.bump, root, results_delivered=1, **{_COUNTER[outcome]: 1})
+def _event_host(event: dict) -> str:
+    if event.get("host") == "pi":
+        return "pi"
+    return "codex" if "turn_id" in event else "claude"
+
+
+def _record_result(root: Path, base: dict, outcome: str, records: list[dict]) -> set[str]:
+    counts = (
+        {"nested_results": 1}
+        if base.get("parent_tool_use_id")
+        else {"results_delivered": 1, _COUNTER[outcome]: 1}
+    )
+    return state.record_result(root, records, host=base["host"], **counts)
+
+
+def _gap(base: dict, outcome: str, reason: str | None) -> dict:
+    return {**base, **_EMPTY_FINDING, "outcome": outcome, "reason": reason}
 
 
 def _record_gap(root: Path, base: dict, reason: str) -> None:
-    """Count a result that was not scanned at all and put the gap on record."""
-    _count_result(root, base, "not_scanned")
-    record = {**base, **_EMPTY_FINDING, "outcome": "not_scanned", "reason": reason}
-    _try(state.append_event, root, record)
+    _record_result(root, base, "not_scanned", [_gap(base, "not_scanned", reason)])
 
 
 def _result_event_name(raw: bytes) -> str | None:
@@ -128,7 +137,7 @@ def _handle_unreadable(raw: bytes, reason: str = "undecodable-event") -> dict | 
         root = None
     if root:
         base = dict.fromkeys(("session", "tool_use_id", "transcript", "source_id"))
-        base.update(ts=datetime.now(UTC).isoformat(), event=kind)
+        base.update(ts=datetime.now(UTC).isoformat(), event=kind, host=None)
         if "--host=pi" in sys.argv[1:]:
             base.update(host="pi", view=None, parent_tool_use_id=None)
         _record_gap(root, base, reason)
@@ -143,7 +152,9 @@ def _handle_result(event: dict, kind: str, root: Path | None, key_root: Path) ->
 
     server = event.get("mcp_server")
     server_name = _str(server.get("name")) if isinstance(server, dict) else None
+    host = _event_host(event)
     base = {
+        "host": host,
         "ts": datetime.now(UTC).isoformat(),
         "session": _str(event.get("session_id")),
         "event": kind,
@@ -151,9 +162,9 @@ def _handle_result(event: dict, kind: str, root: Path | None, key_root: Path) ->
         "transcript": _str(event.get("transcript_path")),
         "source_id": source_id_for(_str(event.get("tool_name")) or "", server_name),
     }
-    pi = event.get("host") == "pi"
+    pi = host == "pi"
     if pi:
-        base.update(host="pi", view=None, parent_tool_use_id=_str(event.get("parent_tool_use_id")))
+        base.update(view=None, parent_tool_use_id=_str(event.get("parent_tool_use_id")))
     views = ["delivered" if pi else None]
     if pi and isinstance(event.get("envelope"), dict):
         views.append("raw")
@@ -192,13 +203,9 @@ def _handle_result(event: dict, kind: str, root: Path | None, key_root: Path) ->
 
     recorded: set[str] = set()
     if root:
-        _count_result(root, base, outcome)
+        records = []
         if outcome != "complete":
-            _try(
-                state.append_event,
-                root,
-                {**base, **_EMPTY_FINDING, "outcome": outcome, "reason": reason},
-            )
+            records.append(_gap(base, outcome, reason))
         for view, f in findings:
             record = {
                 **base,
@@ -213,8 +220,8 @@ def _handle_result(event: dict, kind: str, root: Path | None, key_root: Path) ->
             }
             if pi:
                 record["view"] = view
-            if _try(state.append_event, root, record):
-                recorded.add(f.finding_id)
+            records.append(record)
+        recorded = _record_result(root, base, outcome, records)
 
     high = sorted(
         (f for _, f in findings if f.severity == "high"),
@@ -235,7 +242,7 @@ def _handle_result(event: dict, kind: str, root: Path | None, key_root: Path) ->
     if pi:
         return {"systemMessage": message, "digests": sorted({f.digest for f in high})}
     late = (
-        "turn_id" not in event
+        host == "claude"
         and oversized
         and any(f.ranges and f.ranges[0][1] >= PREVIEW_LIMIT for f in high)
     )
@@ -275,7 +282,8 @@ def main() -> None:
     if not isinstance(event, dict):
         return
     kind = event.get("hook_event_name")
-    if event.get("host") == "pi":
+    host = _event_host(event)
+    if host == "pi":
         if kind == "Ping":
             sys.stdout.write('{"ok": true}')
             sys.stdout.flush()
@@ -292,9 +300,9 @@ def main() -> None:
     if kind == "PreToolUse":
         # A call a pi codemode script makes is not a request from the model: its result is
         # counted under nested_results, so counting it here would read as an unmatched request.
-        nested = event.get("host") == "pi" and bool(_str(event.get("parent_tool_use_id")))
+        nested = host == "pi" and bool(_str(event.get("parent_tool_use_id")))
         if root and not nested:
-            _try(state.bump, root, calls_requested=1)
+            _try(state.bump, root, host=host, calls_requested=1)
         return
     if root:
         try:
