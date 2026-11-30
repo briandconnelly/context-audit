@@ -81,8 +81,7 @@ def _keys(host: str) -> frozenset[str]:
 
 # The plugin's runtime files, which a receipt's build digest covers. In a repository or
 # release tree they sit beside the package; a wheel carries hooks/ and bin/ inside the
-# package under _runtime/ (see pyproject.toml), and carries neither the pi extension nor
-# package.json, so in a wheel those two are hashed as missing.
+# package under _runtime/ (see pyproject.toml), the pi extension and package.json included.
 _PACKAGE = Path(__file__).resolve().parent
 
 

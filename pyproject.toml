@@ -23,6 +23,8 @@ packages = ["context_audit"]
 "hooks/hooks.json" = "context_audit/_runtime/hooks/hooks.json"
 "bin/context-audit" = "context_audit/_runtime/bin/context-audit"
 "bin/context-audit-hook" = "context_audit/_runtime/bin/context-audit-hook"
+"package.json" = "context_audit/_runtime/package.json"
+"extensions/context-audit.ts" = "context_audit/_runtime/extensions/context-audit.ts"
 
 [tool.hatch.build.targets.sdist]
 only-include = ["context_audit", "README.md", "LICENSE", "pyproject.toml"]

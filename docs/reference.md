@@ -141,7 +141,7 @@ Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventor
 - **Self-test**, per entry point; a failure voids the negative claims for that entry point, and its positive findings stand.
 - **Capability**, per probed behaviour: `shown`, `not_shown`, `inconclusive`, or `unverified`, each for one frontend (`terminal` or `headless`) and permission mode (`default` or `pre-allowed`) in Claude Code, or one frontend and MCP exposure in pi.
   A behaviour counts as shown only from a receipt for the same host that matches its installed version (`claude --version` or `pi --version`, each asked for with a two-second limit), this plugin's version, and the digest of this build's runtime files (`context_audit/*.py`, `hooks/hooks.json`, `bin/*`, the pi manifest `package.json`, and the pi extension `extensions/*.ts`); a receipt from any other build reads `unverified`.
-  In an installed wheel, which carries hooks and launchers but not the pi files, those two are hashed as missing, so a receipt taken on a plugin directory or release tree does not match a wheel's `context-audit`.
+  An installed wheel carries the same files, so its `context-audit` computes the same digest as the plugin directory.
   Receipts are written by the development probe (`CONTEXT_AUDIT_HOME=<state dir> uv run python -m probe --receipts`, with `--host pi` for pi); a fresh install has none, so every behaviour reads `unverified`.
   `receipts.json` holds receipts for both hosts, each naming its `host`; one written before receipts named a host reads as a Claude Code receipt.
 - **Observation**, as counts: calls requested, results delivered to the hook, and results fully, partly, and not scanned.

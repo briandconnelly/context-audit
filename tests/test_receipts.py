@@ -333,29 +333,26 @@ def test_pi_capability_is_per_exposure(tmp_path):
     ]  # fmt: skip
 
 
-def test_build_digest_in_a_wheel_layout_hashes_the_pi_files_as_missing(tmp_path):
+def test_build_digest_in_a_wheel_layout_matches_the_plugin_directory(tmp_path):
     import shutil
+    import tomllib
     from pathlib import Path
 
     repo = Path(receipts.__file__).resolve().parent.parent
     wheel = tmp_path / "site"
     shutil.copytree(repo / "context_audit", wheel / "context_audit",
                     ignore=shutil.ignore_patterns("__pycache__", "_runtime"))  # fmt: skip
-    runtime = wheel / "context_audit" / "_runtime"
-    shutil.copytree(repo / "hooks", runtime / "hooks")
-    shutil.copytree(repo / "bin", runtime / "bin")
-    plain = tmp_path / "plain"
-    shutil.copytree(wheel / "context_audit", plain / "context_audit",
-                    ignore=shutil.ignore_patterns("_runtime"))  # fmt: skip
-    shutil.copytree(repo / "hooks", plain / "hooks")
-    shutil.copytree(repo / "bin", plain / "bin")
-    # A wheel and a plugin directory with no pi files have one digest; adding them changes it.
-    assert receipts.build_digest(wheel) == receipts.build_digest(plain)
-    assert receipts.build_digest(wheel) != receipts.build_digest()
-    (plain / "extensions").mkdir()
-    shutil.copy(repo / "extensions" / "context-audit.ts", plain / "extensions")
-    shutil.copy(repo / "package.json", plain / "package.json")
-    assert receipts.build_digest(plain) == receipts.build_digest()
+    with (repo / "pyproject.toml").open("rb") as f:
+        meta = tomllib.load(f)
+    # Lay the wheel out as pyproject.toml's force-include table does.
+    for src, dst in meta["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"].items():
+        (wheel / dst).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(repo / src, wheel / dst)
+    assert not (wheel / "hooks").exists()
+    assert receipts.build_digest(wheel) == receipts.build_digest(repo)
+    # The pi files are part of it: a wheel without them has another digest.
+    (wheel / "context_audit" / "_runtime" / "extensions" / "context-audit.ts").unlink()
+    assert receipts.build_digest(wheel) != receipts.build_digest(repo)
 
 
 @pytest.mark.parametrize(
