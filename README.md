@@ -15,7 +15,7 @@ On a high finding, Claude Code and Codex also give the model a fixed note about 
 ## What it does
 
 - **Audits what's installed.** It scans your skills, commands, agents, and plugin hook prompts, then reports what it found and what it couldn't check.
-- **Watches MCP tool results as they arrive.** When a result looks like it is steering the agent, it adds a short on-screen warning with an ID to investigate. The result itself still reaches the agent unchanged.
+- **Watches MCP tool results as they arrive**, and in pi the results of other extensions' tools. When a result looks like it is steering the agent, it adds a short on-screen warning with an ID to investigate. The result itself still reaches the agent unchanged.
 - **Keeps flagged text out of its own reports.** Its reports and warnings carry IDs and labels, not the flagged passages, so you look at the evidence yourself, in your own terminal.
 
 ## Install
@@ -80,6 +80,7 @@ A finding means the text *looks like* an unexpected instruction, not that anyone
 On-screen warnings have been confirmed in Claude Code's terminal with the default permission mode.
 In pi the warning is for you only: it appears on screen in the interactive terminal and on standard error in print and JSON modes, and nothing is sent to the model.
 The pi extension watches the results of MCP tools, of pi's `codemode` tool, of `tool_search`, and of the MCP resource tools.
+It also watches the results of tools that other extensions register, whatever they are named; the tools pi ships for files and the shell are not watched.
 With pi's default "codemode" exposure, MCP calls made inside a script are scanned too, but pi does not save their results, so `context-audit show` reports "evidence unavailable" for those findings unless the script passed the same text on to the model.
 As in Claude Code, a pi capability is reported as shown only from a probe receipt for your pi version and this build; a fresh install has none, so every pi capability reads unverified.
 Use `context-audit status --codex` in Codex, `context-audit status` in Claude Code, or `context-audit status --pi` in pi to check what the hooks observed.
@@ -129,7 +130,7 @@ The second opinion is advisory: it appears next to the scanner's results and nev
 It's a tripwire, not a guard.
 
 - **It can be evaded.** Rewording gets past it; it's not a defence against a determined attacker.
-- **It covers some sources, not all.** The pi extension scans MCP tool descriptions and server instructions during sessions. Web fetches, file reads, and a skill's supporting files are outside coverage.
+- **It covers some sources, not all.** The pi extension scans MCP tool descriptions and server instructions during sessions, but not the descriptions of tools that other extensions register. The tools each host ships for web fetches and file reads, and a skill's supporting files, are outside coverage.
 - **It's English-first.** Instructions in other languages are mostly missed.
 - **It misses some, and flags some harmless text.** On three test sets of hidden instructions, each written by a different author, it flagged between 55% and 88% as high.
 

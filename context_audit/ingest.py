@@ -368,6 +368,25 @@ def _envelope(c: _Collector, blocks: list, response: dict) -> None:
         c._walk(structured, "response", 0)
 
 
+# pi's own MCP tools, as the pi extension lists them (COVERED in extensions/context-audit.ts).
+PI_MCP_TOOLS = frozenset(
+    {
+        "codemode",
+        "tool_search",
+        "list_mcp_resources",
+        "list_mcp_resource_templates",
+        "read_mcp_resource",
+    }
+)
+
+
+def pi_names_mcp(tool: str) -> bool:
+    """Whether the pi extension reads this tool's details as pi's MCP support writes them.
+
+    Any other tool it watches is one pi did not ship, whose details are its own."""
+    return tool.startswith("mcp__") or tool in PI_MCP_TOOLS
+
+
 def pi_delivered_content(event: dict, blocks: list, *, waive_envelope_check: bool) -> list:
     """Remove pi's verified cut note from the delivered view, leaving the event intact."""
     path = event.get("cut_output_path")

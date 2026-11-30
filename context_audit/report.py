@@ -56,6 +56,8 @@ PI_CAPABILITY_BEHAVIOURS = (
     "result-over-budget",
     "error",
     "resource-read",
+    "result-extension-tool",
+    "mcp-replacement",
     "metadata-description",
     "metadata-instructions",
     "owner-warning",

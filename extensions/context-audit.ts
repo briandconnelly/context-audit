@@ -1,5 +1,7 @@
-// context-audit for pi: hands MCP results and registry metadata to bin/context-audit-hook.
+// context-audit for pi: hands tool results and MCP registry metadata to bin/context-audit-hook.
 //
+// Covered: MCP tools and pi's own MCP tools, by name, and every other tool the registry says
+// pi did not ship (an extension's or an embedding application's), by where it came from.
 // Guarantees:
 // - Warn-only: never blocks a tool call, never alters a tool result (tool_result returns nothing).
 // - Fail-open: a missing launcher, missing Python, crash, timeout or full queue loses only the
@@ -8,6 +10,8 @@
 //   model, and only the hook's fixed "context-audit: " messages are ever shown.
 // - Sent to the hook (on stdin, nowhere else): session id and file, tool call ids, tool name,
 //   MCP server name when known, error flag, and the result's content and structuredContent.
+//   A tool covered only for where it came from is sent by name alone: its `details` are its
+//   own, so they are never read as an MCP server name or as pi's saved-output path.
 //   The launcher runs as `sh <launcher> --host=pi`.
 // - Bounded: each observation has one deadline from the moment it is asked for, queued or
 //   running, so a tool_result handler waits at most about resultTimeoutMs. A launcher that
@@ -61,8 +65,15 @@ export function defaultOptions(): Options {
   };
 }
 
+/** An MCP tool or one of pi's own MCP tools, going by its name. */
 export function isCovered(name: unknown): boolean {
   return typeof name === "string" && (name.startsWith("mcp__") || COVERED.has(name));
+}
+
+/** A registry entry that says pi did not ship the tool. One that says nothing is not one. */
+export function isForeign(tool: any): boolean {
+  const source = tool?.sourceInfo?.source;
+  return typeof source === "string" && source !== "" && source !== "builtin";
 }
 
 /** The hook's message, only when it is a short fixed-prefix string with no control characters. */
@@ -128,6 +139,22 @@ export function createExtension(options: Options) {
     const remembered = new Map<string, Set<string>>();
     const metadataHashes = new Map<string, MetadataEntry["version"]>();
     const metadataWarnings = new Set<string>();
+    // Ids of calls covered when they were requested, so a registry that changes during a
+    // call cannot leave a counted request without its result.
+    const coveredCalls = new Set<string>();
+
+    // "mcp" by name; "other" when the registry says pi did not ship the tool; else null.
+    // The registry is read each time: a tool can be registered or replaced mid-session.
+    function coverage(name: unknown): "mcp" | "other" | null {
+      if (typeof name !== "string") return null;
+      if (isCovered(name)) return "mcp";
+      try {
+        const foreign = pi.getAllTools().some((t: any) => t?.name === name && isForeign(t));
+        return foreign ? "other" : null;
+      } catch {
+        return null;
+      }
+    }
 
     function rememberDigests(known: Set<string>, digests: string[]): void {
       for (const d of digests) known.add(d);
@@ -195,6 +222,7 @@ export function createExtension(options: Options) {
       remembered.clear();
       metadataHashes.clear();
       metadataWarnings.clear();
+      coveredCalls.clear();
       for (const job of queue.splice(0)) {
         clearTimeout(job.expire);
         job.resolve(null);
@@ -283,6 +311,7 @@ export function createExtension(options: Options) {
     }
 
     function serverFor(name: string, event: any): string | null {
+      if (!isCovered(name)) return null;
       const direct = nonEmpty(event?.details?.server);
       if (direct !== null || !name.startsWith("mcp__")) return direct;
       try {
@@ -438,7 +467,13 @@ export function createExtension(options: Options) {
     pi.on("tool_call", (event: any, ctx: any) => {
       try {
         const name = event?.toolName;
-        if (scanning === "off" || !isCovered(name)) return undefined;
+        if (scanning === "off" || coverage(name) === null) return undefined;
+        if (typeof event.toolCallId === "string") {
+          coveredCalls.add(event.toolCallId);
+          while (coveredCalls.size > MAX_REMEMBERED) {
+            coveredCalls.delete(coveredCalls.values().next().value as string);
+          }
+        }
         const from = generation;
         const input = JSON.stringify(base(name, event, ctx, "PreToolUse", serverFor(name, event)));
         run(input, options.resultTimeoutMs).then(
@@ -456,7 +491,9 @@ export function createExtension(options: Options) {
     pi.on("tool_result", async (event: any, ctx: any) => {
       try {
         const name = event?.toolName;
-        if (scanning === "off" || !isCovered(name)) return undefined;
+        if (scanning === "off" || typeof name !== "string") return undefined;
+        const requested = coveredCalls.delete(event.toolCallId);
+        if (!requested && coverage(name) === null) return undefined;
         const from = generation;
         let input: string;
         try {
@@ -464,7 +501,7 @@ export function createExtension(options: Options) {
           hookEvent.is_error = event.isError === true;
           hookEvent.content = Array.isArray(event.content) ? event.content : [];
           hookEvent.envelope = event.structuredContent ?? null;
-          const cutPath = event.details?.fullOutputPath;
+          const cutPath = isCovered(name) ? event.details?.fullOutputPath : undefined;
           if (typeof cutPath === "string") hookEvent.cut_output_path = cutPath;
           input = serialize(hookEvent);
         } catch {

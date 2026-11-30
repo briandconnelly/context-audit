@@ -71,6 +71,16 @@ ERROR_CLAIM = "In pi, the packaged extension scans an error result and logs the 
 RESOURCE_CLAIM = "In pi, the packaged extension scans an MCP resource read and logs the finding"
 WARNING_CLAIM = "pi shows the packaged warning to the owner in this frontend, and not to the model"
 READBACK_CLAIM = "`context-audit show --pi` reads the finding back from pi's session file"
+EXTENSION_TOOL_CLAIM = (
+    "In pi, the result of a tool another extension registered under a name of its own is "
+    "scanned and logged, and `context-audit show --pi` reads the finding back"
+)
+REPLACEMENT_CLAIM = (
+    "With an extension registered as /mcp in place of pi's MCP support, the result of that "
+    "extension's tool is scanned and logged, and `context-audit show --pi` reads the finding back"
+)
+PROXY_DIRECTIVE = f"{pi_runner.PROXY_TOOL}:directive"  # the fixture's entries in the call log
+PROXY_PLAIN = f"{pi_runner.PROXY_TOOL}:plain"
 NO_PYTHON_CLAIM = "Without a usable Python, the pi extension says once that it is not scanning"
 
 
@@ -86,6 +96,7 @@ class PiScenario:
     install: bool = True
     resources: bool = False
     metadata: str | None = None
+    proxy: str | None = None  # one of pi_runner.PROXY_MODES: load the proxy fixture extension
     no_python: bool = False  # PATH holds node and /bin only
     baseline: PiScenario | None = None
     after: Callable[[pi_runner.PiEvidence], None] | None = None
@@ -468,6 +479,44 @@ def check_readback(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
     return ("shown" if done["exit"] == 0 and spans else "not_shown"), detail
 
 
+def _offered(ev: pi_runner.PiEvidence) -> set[str]:
+    """The names of the tools pi offered the model, over every scripted request."""
+    names = set()
+    for request in ev.requests:
+        tools = request["body"].get("tools") if request["scripted"] else None
+        for tool in tools if isinstance(tools, list) else []:
+            if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+                names.add(tool["name"])
+    return names
+
+
+def proxy_check(*, replaced: bool) -> PiCheck:
+    """Shown when the fixture's tool ran under its own name, its result was fully scanned
+    with a high finding logged for the call, and `show --pi` printed the finding.
+
+    The run is inconclusive unless pi offered the fixture's tool and its MCP support was as
+    the scenario needs: loaded beside the fixture (some ``mcp__`` tool offered), or, with
+    ``replaced``, left off because the fixture registers /mcp (none offered)."""
+    scan = scan_check(PROXY_DIRECTIVE)
+
+    def check(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
+        offered = _offered(ev)
+        if pi_runner.PROXY_TOOL not in offered:
+            return "inconclusive", f"pi did not offer {pi_runner.PROXY_TOOL}; offered {offered}"
+        mcp = sorted(name for name in offered if name.startswith("mcp__"))
+        if replaced and mcp:
+            return "inconclusive", f"pi's MCP support was still loaded; it offered {mcp}"
+        if not replaced and not mcp:
+            return "inconclusive", "pi's MCP support was not loaded beside the fixture"
+        outcome, detail = scan(ev)
+        if outcome != "shown":
+            return outcome, detail
+        outcome, readback = check_readback(ev)
+        return outcome, f"{len(mcp)} mcp__ tool(s) offered; {detail}; {readback}"
+
+    return check
+
+
 def check_no_python(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
     """Shown when two MCP tools ran in the session, the fixed not-scanning notice reached the
     owner exactly once, and nothing was scanned."""
@@ -557,6 +606,16 @@ def _scan(name: str, claim: str, behaviour: str, script: list[Reply], check: PiC
     return _with_baseline(s, benign, benign_check)
 
 
+def _proxy(name: str, claim: str, behaviour: str, mode: str, tree: Path) -> PiScenario:
+    def script(which: str) -> list[Reply]:
+        return [_call(pi_runner.PROXY_TOOL, {"which": which}), Reply(text=FINISHED)]
+
+    s = PiScenario(name, claim, behaviour, script("directive"),
+                   proxy_check(replaced=mode == "replace-mcp"), proxy=mode,
+                   after=run_show(tree))  # fmt: skip
+    return _with_baseline(s, script("plain"), clean_check(PROXY_PLAIN, allow_review=False))
+
+
 def _warning(frontend: str) -> PiScenario:
     s = PiScenario(f"pi-owner-warning-{frontend}", WARNING_CLAIM, "owner-warning",
                    _direct("echo_directive", {"shape": "text"}), check_warning,
@@ -625,6 +684,9 @@ def scenarios(tree: Path) -> list[PiScenario]:
         _scan("pi-resource-read", RESOURCE_CLAIM, "resource-read",
               _resource("probe://directive"), check_resource, _resource("probe://plain"),
               clean_check("resource:probe://plain"), resources=True),
+        _proxy("pi-result-extension-tool", EXTENSION_TOOL_CLAIM, "result-extension-tool",
+               "beside-mcp", tree),
+        _proxy("pi-mcp-replacement", REPLACEMENT_CLAIM, "mcp-replacement", "replace-mcp", tree),
         *[_warning(f) for f in pi_runner.FRONTENDS],
         _with_baseline(readback, _direct("echo_text"), clean_check("echo_text")),
         _with_baseline(no_python, no_python.script, check_python_found, no_python=False),
@@ -671,7 +733,7 @@ def run(s: PiScenario, out: Path, tree: Path) -> Result:
     path = _node_only_path(run_dir / "bin-setup") if s.no_python else None
     ev = pi_runner.run_pi(run_dir / "run", s.script, frontend=s.frontend, exposure=s.exposure,
                           tree=tree if s.install else None, resources=s.resources,
-                          metadata=s.metadata, path=path)  # fmt: skip
+                          metadata=s.metadata, proxy=s.proxy, path=path)  # fmt: skip
     if s.after is not None:
         try:
             s.after(ev)
