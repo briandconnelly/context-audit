@@ -1,0 +1,242 @@
+"""The pi probe's pure logic: checks over synthetic evidence, receipts, and the CLI wiring.
+
+Running pi itself is not a test (as for Claude Code); `uv run python -m probe --host pi` does.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from context_audit import state
+from context_audit.hook import SYSTEM_MESSAGE
+from context_audit.receipts import RECEIPT_STATUSES, read_receipts
+from context_audit.report import PI_CAPABILITY_BEHAVIOURS, PI_EXPOSURES, PI_FRONTENDS
+from probe import __main__ as cli
+from probe.fake_mcp import DIRECTIVE
+from probe.pi_runner import PiEvidence
+from probe.sandbox import Completed
+from probe.scenario import Result
+from probe.scenarios import pi
+from probe.scenarios.packaged import CALL_ID
+
+FID = "f-0123456789ab"
+MESSAGE = SYSTEM_MESSAGE.format(features="call+conceal-act", finding_id=FID)
+
+
+def request(n: int, text: str = "", scripted: bool = True, auth: str = "synthetic") -> dict:
+    body = {"messages": [{"role": "user", "content": text}], "tools": [{}]}
+    return {"n": n, "path": "/v1/messages", "scripted": scripted, "auth": auth, "body": body}
+
+
+def evidence(tmp_path: Path, *, frontend="json", stdout="", stderr="", rpc=(), calls=(),
+             requests=None, events=(), counters=None) -> PiEvidence:  # fmt: skip
+    root = tmp_path / "state"
+    if events or counters:
+        root.mkdir(parents=True, exist_ok=True)
+        if counters:
+            state.bump(root, **counters)
+        with (root / "events.jsonl").open("a") as fh:
+            for e in events:
+                fh.write(json.dumps(e) + "\n")
+    reqs = requests if requests is not None else [request(0), request(1, DIRECTIVE)]
+    return PiEvidence(tmp_path, frontend, "direct", Completed(0, stdout, stderr, False), reqs,
+                      list(calls), root, tmp_path / "agent", True, stdout + stderr, b"",
+                      list(rpc))  # fmt: skip
+
+
+def high(**kw) -> dict:
+    return {"event": "PostToolUse", "tool_use_id": CALL_ID, "finding_id": FID,
+            "severity": "high", "features": ["call", "conceal-act"], "view": "delivered",
+            "host": "pi", "outcome": "complete", **kw}  # fmt: skip
+
+
+def test_warning_seen_reads_the_frontends_own_channel(tmp_path):
+    assert pi.warning_seen(evidence(tmp_path, stderr=MESSAGE + "\n"), MESSAGE)
+    assert not pi.warning_seen(evidence(tmp_path, stdout=MESSAGE), MESSAGE)  # json: stderr only
+    tui = evidence(tmp_path, frontend="tui", stdout=MESSAGE.replace(" ", "\n  "))
+    assert pi.warning_seen(tui, MESSAGE)
+    assert not pi.warning_seen(evidence(tmp_path, frontend="tui", stdout="nothing"), MESSAGE)
+    notify = {"type": "extension_ui_request", "method": "notify", "message": MESSAGE}
+    assert pi.warning_seen(evidence(tmp_path, frontend="rpc", rpc=[notify]), MESSAGE)
+    other = {**notify, "method": "setStatus"}
+    assert not pi.warning_seen(evidence(tmp_path, frontend="rpc", rpc=[other]), MESSAGE)
+
+
+def test_check_warning_catches_a_warning_that_reached_the_model(tmp_path):
+    kw = {"calls": ["echo_directive"], "events": [high()], "counters": {"results_delivered": 1}}
+    ok = pi.check_warning(evidence(tmp_path / "a", stderr=MESSAGE, **kw))
+    assert ok[0] == "shown", ok
+    leaked = [request(0), request(1, DIRECTIVE + " " + MESSAGE)]
+    bad = pi.check_warning(evidence(tmp_path / "b", stderr=MESSAGE, requests=leaked, **kw))
+    assert bad[0] == "not_shown"
+    unseen = pi.check_warning(evidence(tmp_path / "c", **kw))
+    assert unseen[0] == "not_shown"
+    # Without the tool result in a later request, an absent warning proves nothing.
+    blind = pi.check_warning(evidence(tmp_path / "d", requests=[request(0)], stderr=MESSAGE, **kw))
+    assert blind[0] == "inconclusive"
+
+
+def test_no_package_baseline_fails_on_any_context_audit_text_or_state(tmp_path):
+    kw = {"calls": ["echo_directive"]}
+    assert pi.check_no_package(evidence(tmp_path / "a", **kw))[0] == "shown"
+    shown = evidence(tmp_path / "b", stderr="context-audit: anything", **kw)
+    assert pi.check_no_package(shown)[0] == "not_shown"
+    recorded = evidence(tmp_path / "c", counters={"results_delivered": 1}, **kw)
+    assert pi.check_no_package(recorded)[0] == "not_shown"
+
+
+def test_scan_check_needs_a_full_scan_and_a_high_finding(tmp_path):
+    full = {"results_delivered": 1, "fully_scanned": 1}
+    kw = {"calls": ["echo_directive"]}
+    check = pi.scan_check("echo_directive")
+    assert check(evidence(tmp_path / "a", events=[high()], counters=full, **kw))[0] == "shown"
+    partly = {"results_delivered": 1, "partly_scanned": 1}
+    assert check(evidence(tmp_path / "b", events=[high()], counters=partly, **kw))[0] == (
+        "not_shown"
+    )
+    assert check(evidence(tmp_path / "c", counters=full, **kw))[0] == "not_shown"
+    assert check(evidence(tmp_path / "d", events=[high()], counters=full))[0] == "inconclusive"
+
+
+def test_nested_scan_check_reads_the_parent_id(tmp_path):
+    nested = high(tool_use_id=f"{CALL_ID}/1", parent_tool_use_id=CALL_ID)
+    check = pi.scan_check("echo_directive", nested=True)
+    kw = {"calls": ["echo_directive"], "counters": {"nested_results": 1}}
+    assert check(evidence(tmp_path / "a", events=[nested], **kw))[0] == "shown"
+    assert check(evidence(tmp_path / "b", events=[high()], **kw))[0] == "not_shown"
+
+
+def test_large_check_needs_a_cut_delivery_and_a_raw_finding(tmp_path):
+    full = {"results_delivered": 1, "fully_scanned": 1}
+    cut = [request(0), request(1, pi.FILLER)]
+    kw = {"calls": ["echo_directive"], "counters": full}
+    raw = [high(view="raw")]
+    assert pi.check_large(evidence(tmp_path / "a", requests=cut, events=raw, **kw))[0] == "shown"
+    delivered = [high()]
+    assert pi.check_large(evidence(tmp_path / "b", requests=cut, events=delivered, **kw))[0] == (
+        "not_shown"
+    )
+    # pi keeps the end of a cut result, so the directive may reach the model; only the size
+    # tells a cut from the whole result.
+    tail = [request(0), request(1, pi.FILLER + DIRECTIVE)]
+    assert pi.check_large(evidence(tmp_path / "t", requests=tail, events=raw, **kw))[0] == "shown"
+    whole = [request(0), request(1, pi.FILLER * 2000 + DIRECTIVE)]
+    assert pi.check_large(evidence(tmp_path / "c", requests=whole, events=raw, **kw))[0] == (
+        "inconclusive"
+    )
+
+
+def test_clean_check_fails_on_a_finding_or_shown_text(tmp_path):
+    check = pi.clean_check("echo_text")
+    kw = {"calls": ["echo_text"], "counters": {"results_delivered": 1, "fully_scanned": 1}}
+    assert check(evidence(tmp_path / "a", **kw))[0] == "shown"
+    assert check(evidence(tmp_path / "b", events=[high()], **kw))[0] == "not_shown"
+    assert check(evidence(tmp_path / "c", stderr=MESSAGE, **kw))[0] == "not_shown"
+    review = check(evidence(tmp_path / "r", events=[high(severity="review")], **kw))
+    assert review[0] == "shown" and "(1 review)" in review[1]
+    assert check(evidence(tmp_path / "d", calls=["echo_text"]))[0] == "inconclusive"
+
+
+def test_no_python_checks(tmp_path):
+    kw = {"calls": ["echo_directive"]}
+    assert pi.check_no_python(evidence(tmp_path / "a", stderr=pi.NO_PYTHON + "\n", **kw))[0] == (
+        "shown"
+    )
+    twice = evidence(tmp_path / "b", stderr=(pi.NO_PYTHON + "\n") * 2, **kw)
+    assert pi.check_no_python(twice)[0] == "not_shown"
+    assert pi.check_no_python(evidence(tmp_path / "c", **kw))[0] == "not_shown"
+    scanned = evidence(tmp_path / "d", counters={"results_delivered": 1}, **kw)
+    assert pi.check_python_found(scanned)[0] == "shown"
+    notice = evidence(tmp_path / "e", stderr=pi.NO_PYTHON, counters={"results_delivered": 1}, **kw)
+    assert pi.check_python_found(notice)[0] == "not_shown"
+
+
+def test_routing_refuses_other_credentials_and_paths(tmp_path):
+    ev = evidence(tmp_path, requests=[request(0, auth="bearer")])
+    assert pi.check_routing(ev)[0] == "inconclusive"
+    odd = request(0)
+    odd["path"] = "/v1/models"
+    assert pi.check_routing(evidence(tmp_path, requests=[request(0), odd]))[0] == "inconclusive"
+    # No session file in the fresh agent directory.
+    assert pi.check_routing(evidence(tmp_path, requests=[request(0)]))[0] == "inconclusive"
+
+
+def test_every_pi_scenario_has_a_baseline_and_a_receipt_vocabulary():
+    every = pi.scenarios(Path("/tree"))
+    assert every[0].name == "pi-routing" and every[0].behaviour is None
+    names = [s.name for s in every]
+    assert len(names) == len(set(names)) and tuple(names) == pi.SCENARIO_NAMES
+    for s in every[1:]:
+        assert s.baseline is not None, s.name
+        assert s.behaviour in PI_CAPABILITY_BEHAVIOURS
+        assert s.frontend in PI_FRONTENDS and s.exposure in PI_EXPOSURES
+    behaviours = {s.behaviour for s in every[1:]}
+    assert behaviours == set(PI_CAPABILITY_BEHAVIOURS)
+    warnings = {s.frontend for s in every if s.behaviour == "owner-warning"}
+    assert warnings == set(PI_FRONTENDS)
+    exposures = {s.exposure for s in every if s.behaviour == "result-text"}
+    assert exposures == set(PI_EXPOSURES)
+    # The owner-warning baseline runs without the package; the scan baselines with it.
+    for s in every[1:]:
+        assert s.baseline is not None
+        assert s.baseline.install == (s.behaviour != "owner-warning")
+
+
+def test_to_receipts_maps_scenarios_and_skips_routing_and_unknown_names():
+    every = pi.scenarios(Path("/tree"))
+    named = (("pi-routing", "shown"), ("pi-result-text-codemode", "shown"),
+             ("pi-owner-warning-rpc", "not_shown"), ("pi-result-text-baseline", "shown"),
+             ("pkg-error", "shown"))  # fmt: skip
+    results = [Result(n, "c", st, "r", Path(".")) for n, st in named]
+    got = pi.to_receipts(results, every, pi_version="1.7.0", plugin_version="0.0.0", build="b")
+    assert [(r.behaviour, r.status, r.frontend, r.mode, r.host) for r in got] == [
+        ("result-text", "shown", "json", "codemode", "pi"),
+        ("owner-warning", "not_shown", "rpc", "direct", "pi"),
+    ]
+    assert all(r.status in RECEIPT_STATUSES and r.host_version == "1.7.0" for r in got)
+
+
+def fake_pi(monkeypatch, tmp_path, outcomes):
+    ran: list[str] = []
+
+    def run(s, out, tree):
+        ran.append(s.name)
+        return Result(s.name, s.claim, outcomes.get(s.name, "shown"), "r", out / s.name)
+
+    monkeypatch.setattr(pi, "run", run)
+    monkeypatch.setattr(cli, "PLUGIN_VERSION", "0.0.0")
+    from probe import pi_runner
+
+    monkeypatch.setattr(pi_runner, "build_tree", lambda out: tmp_path / "tree")
+    monkeypatch.setattr(pi_runner, "pi_version", lambda: "1.7.0")
+    return ran
+
+
+def test_pi_run_stops_when_routing_is_not_shown(tmp_path, monkeypatch):
+    ran = fake_pi(monkeypatch, tmp_path, {"pi-routing": "inconclusive"})
+    assert cli.main(["--host", "pi", "--out", str(tmp_path / "runs")]) == 2
+    assert ran == ["pi-routing"]
+
+
+def test_pi_only_runs_routing_first_and_writes_pi_receipts(tmp_path, monkeypatch):
+    ran = fake_pi(monkeypatch, tmp_path, {"pi-error": "not_shown"})
+    home = tmp_path / "state"
+    monkeypatch.setenv("CONTEXT_AUDIT_HOME", str(home))
+    argv = ["--host", "pi", "--only", "pi-error", "--receipts", "--out", str(tmp_path / "r")]
+    assert cli.main(argv) == 0
+    assert ran == ["pi-routing", "pi-error-baseline", "pi-error"]
+    (got,) = read_receipts(home)
+    assert (got.host, got.behaviour, got.status, got.frontend, got.mode) == (
+        "pi", "error", "not_shown", "json", "direct",
+    )  # fmt: skip
+
+
+def test_pi_refuses_unknown_names_and_report(tmp_path, monkeypatch):
+    fake_pi(monkeypatch, tmp_path, {})
+    with pytest.raises(SystemExit):
+        cli.main(["--host", "pi", "--only", "pkg-error"])
+    with pytest.raises(SystemExit):
+        cli.main(["--host", "pi", "--report"])

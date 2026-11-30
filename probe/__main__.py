@@ -57,8 +57,59 @@ def _merge_receipts(home: Path, new: list[Receipt]) -> Path:
     return home / "receipts.json"
 
 
+def _main_pi(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """The pi scenarios; routing first, and nothing else when it is not shown."""
+    from context_audit.receipts import build_digest
+    from probe import pi_runner
+    from probe.scenarios import pi
+
+    known = set(pi.SCENARIO_NAMES)
+    unknown = [name for name in args.only if name not in known]
+    if unknown:
+        parser.error(f"unknown pi scenario(s): {', '.join(unknown)}")
+    if args.report:
+        parser.error("--report writes the Claude Code results; it does not take --host pi")
+    receipts_home = _receipts_home(args, parser)
+    out = (args.out or Path("runs") / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-pi")).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    tree = pi_runner.build_tree(out)
+    every = pi.scenarios(tree)
+    routing = every[0].name
+    # Routing always runs: no other result means anything unless pi talks to the stub alone.
+    wanted = set(args.only) | {routing} if args.only else set()
+    results: list[Result] = []
+    for scenario in every:
+        if wanted and scenario.name not in wanted:
+            continue
+        baseline, result = pi.run_with_baseline(scenario, out, tree)
+        if baseline is not None:
+            print(f"{baseline.name}: {baseline.outcome} - {baseline.reason}", flush=True)
+        results.append(result)
+        print(f"{result.name}: {result.outcome} - {result.reason}", flush=True)
+        if scenario.name == routing and result.outcome != "shown":
+            print("stopping: routing was not shown; ask the owner before going further", flush=True)
+            return 2
+    if receipts_home is not None:
+        new = pi.to_receipts(results, every, pi_version=pi_runner.pi_version(),
+                             plugin_version=PLUGIN_VERSION, build=build_digest(tree))  # fmt: skip
+        print(f"receipts written to {_merge_receipts(receipts_home, new)}", flush=True)
+    return 0 if results else 1
+
+
+def _receipts_home(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Path | None:
+    if not args.receipts:
+        return None
+    if not os.environ.get("CONTEXT_AUDIT_HOME"):
+        parser.error(
+            "--receipts writes into the state directory named by CONTEXT_AUDIT_HOME, "
+            "which is not set; set it to the directory to write receipts.json into"
+        )
+    return Path(os.environ["CONTEXT_AUDIT_HOME"])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="probe")
+    parser.add_argument("--host", choices=("claude", "pi"), default="claude")
     parser.add_argument("--only", action="append", default=[], metavar="NAME")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--report", action="store_true", help="write docs/research results")
@@ -68,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
         help="write receipts.json for the packaged scenarios into $CONTEXT_AUDIT_HOME",
     )
     args = parser.parse_args(argv)
+    if args.host == "pi":
+        return _main_pi(args, parser)
     known = {s.name for s in ALL_SCENARIOS}
     unknown = [name for name in args.only if name not in known]
     if unknown:

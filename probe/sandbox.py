@@ -50,8 +50,10 @@ def network_denial(
     hidden: tuple[Path, ...] = (), readable: tuple[Path, ...] = ()
 ) -> list[str] | None:
     """The argv prefix that denies non-loopback outbound traffic, or None when unavailable."""
-    if platform.system() == "Darwin" and shutil.which("sandbox-exec"):
-        return ["sandbox-exec", "-p", profile(hidden, readable)]
+    found = shutil.which("sandbox-exec") if platform.system() == "Darwin" else None
+    if found:
+        # By absolute path, so a run whose PATH leaves out /usr/bin still starts.
+        return [found, "-p", profile(hidden, readable)]
     return None
 
 

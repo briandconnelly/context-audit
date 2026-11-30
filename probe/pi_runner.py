@@ -46,7 +46,9 @@ def pi_launcher() -> str:
     found = shutil.which("pi")
     if found is None:
         raise RuntimeError("pi is not on PATH")
-    return found
+    # Resolved, so pi's launcher script need not follow a symlink with readlink, which a run
+    # with a PATH of node and /bin only (no Python) does not have.
+    return os.path.realpath(found)
 
 
 def sandbox(root: Path) -> Sandbox:
