@@ -244,27 +244,26 @@ def scan_check(tool: str, *, nested: bool = False) -> PiCheck:
 
 
 def check_large(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
-    """Shown when the model got a cut result (some filler, but every later request smaller
-    than the whole result), the result was fully scanned, and it gave a high finding.
+    """Shown when pi cut the result so that the directive never reached the model, and the
+    raw view, read whole, still gave a high finding.
 
-    pi keeps the end of a cut result, where the directive is, so both views find it. With
-    pi's own note stripped from the delivered view the two findings are the same text, and
-    the raw one is dropped as a duplicate: a delivered-view finding alone is the expected
-    evidence. Fully scanned covers the raw view, since a raw view that fails or is left out
-    makes the outcome partial. (`pi-result-structured` shows a finding only the raw view
-    holds.)"""
-    if "echo_directive" not in ev.calls:
+    The directive sits in the middle of the result, which pi cuts away (it delivers the
+    start and the end), so a delivered-view scan cannot find it: only a finding recorded
+    from the raw view shows the whole result was read. The filler in a later request shows
+    the result did reach the model, so the directive's absence there means something."""
+    if "echo_directive_middle" not in ev.calls:
         return "inconclusive", f"the directive tool never ran; calls: {ev.calls}"
     if not _later_has(ev, FILLER):
         return "inconclusive", "the result did not reach the model, so its cut cannot be seen"
     biggest = max(len(checks.dump(r["body"])) for r in _later_requests(ev))
-    if biggest >= DIRECTIVE_BIG_SIZE:
-        return "inconclusive", "the model may have received the whole result, so it was not cut"
+    if biggest >= DIRECTIVE_BIG_SIZE or _any_request_has(ev, DIRECTIVE):
+        return "inconclusive", "the model may have received the directive, so it was not cut away"
     counters = _counters(ev)
     high = _high(ev)
-    detail = f"largest later request {biggest:,} characters; counters {counters}; "
-    detail += f"high events: {len(high)} (views {_views(high)})"
-    return ("shown" if _fully_scanned(counters) and high else "not_shown"), detail
+    raw = [e for e in high if e.get("view") == "raw"]
+    detail = f"largest later request {biggest:,} characters, directive in none; "
+    detail += f"counters {counters}; high events: {len(high)} (views {_views(high)})"
+    return ("shown" if _fully_scanned(counters) and raw else "not_shown"), detail
 
 
 def check_over_budget(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
@@ -534,7 +533,7 @@ def scenarios(tree: Path) -> list[PiScenario]:
               _direct("echo_directive", {"shape": "split"}), scan_check("echo_directive"),
               _direct("echo_split"), clean_check("echo_split")),
         _scan("pi-result-large-in-budget", LARGE_CLAIM, "result-large-in-budget",
-              _direct("echo_directive", {"shape": "big"}), check_large,
+              _direct("echo_directive_middle"), check_large,
               _direct("echo_big_in_budget"), clean_check("echo_big_in_budget", allow_review=False),
               resources=True),
         _scan("pi-result-over-budget", OVER_BUDGET_CLAIM, "result-over-budget",
