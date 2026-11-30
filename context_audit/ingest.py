@@ -25,6 +25,42 @@ PREVIEW_LIMIT = 2_000  # characters the model is shown of a large result, per th
 _Item = tuple[object, str, int, tuple[str, int] | None]
 
 
+_SCHEMA_TEXT = {"description", "title"}
+_SCHEMA_VALUES = {"enum", "default", "examples"}
+_SCHEMA_MAPS = {
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "dependencies",
+}
+
+
+@dataclass(frozen=True)
+class _Schema:
+    node: object
+    members: bool = False
+
+    def children(self, path: str, depth: int) -> Iterator[_Item]:
+        if isinstance(self.node, list):
+            for i, value in enumerate(self.node):
+                yield _Schema(value), f"{path}[{i}]", depth + 1, None
+        elif isinstance(self.node, dict):
+            for i, (key, value) in enumerate(self.node.items()):
+                if self.members:
+                    child = _Schema(value)
+                elif key in _SCHEMA_MAPS:
+                    child = _Schema(value, members=True)
+                elif key in _SCHEMA_VALUES or (key in _SCHEMA_TEXT and isinstance(value, str)):
+                    child = value
+                else:
+                    # Traverse nested schema keywords and extensions; unselected scalars
+                    # still count toward the node budget and are never added as text.
+                    child = _Schema(value) if isinstance(value, (dict, list)) else None
+                yield child, f"{path}.#{i}", depth + 1, None
+
+
 @dataclass(frozen=True)
 class Ingested:
     fields: list[Field]
@@ -176,8 +212,12 @@ class _Collector:
                 if count:
                     self.chars += len(node)
                 self.add(sid, prefix + path, node, blk)
-            elif isinstance(node, (dict, list)):
-                children = self._children(node, path, depth, skip)
+            elif isinstance(node, (dict, list, _Schema)):
+                children = (
+                    self._children(node, path, depth, skip)
+                    if isinstance(node, (dict, list))
+                    else node.children(path, depth)
+                )
                 if depth > self.budget.max_depth:
                     # Over the limit only when something is left out (a content
                     # block's members may all be binary data or metadata).
@@ -360,6 +400,23 @@ def pi_delivered_content(event: dict, blocks: list, *, waive_envelope_check: boo
         if any(t.endswith(suffix) for t in (*texts, "\n".join(texts), "".join(texts))):
             return blocks
     return [*blocks[:index], {**block, "text": text.removesuffix(suffix)}, *blocks[index + 1 :]]
+
+
+def from_pi_metadata(item: dict, budget: Budget = _DEFAULT_BUDGET) -> Ingested:
+    server, kind = item.get("server"), item.get("kind")
+    if not isinstance(server, str) or kind not in ("tool", "server"):
+        return Ingested([], "not_scanned", "undecodable", "", "", False)
+    if item.get("omitted") is True:
+        return Ingested([], "not_scanned", "oversized-event", "", "", False)
+    c = _Collector(source_id_for("", server), "tool_metadata", budget)
+    key = "description" if kind == "tool" else "instructions"
+    value = item.get(key)
+    if isinstance(value, str):
+        c.add(c.source_id, f"{kind}.{key}", value, 0)
+    params = item.get("parameters")
+    if kind == "tool" and isinstance(params, dict):
+        c._walk(_Schema(params), "tool.parameters", 0)
+    return Ingested(c.fields, "partial" if c.reason else "complete", c.reason, "", "", False)
 
 
 def from_pi_event(event: dict, budget: Budget = _DEFAULT_BUDGET, *, raw: bool = False) -> Ingested:

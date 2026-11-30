@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +24,7 @@ class ToolCall:
 class Reply:
     text: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
+    delay: float = 0
 
 
 def _blocks(reply: Reply) -> list[dict[str, Any]]:
@@ -137,6 +139,8 @@ class Stub:
                 reply = self._script.pop(0) if self._script else Reply(text="done")
         model = str(body.get("model") or "probe-model")
         if scripted:
+            if reply.delay:
+                time.sleep(reply.delay)
             return 200, _message(reply, n, model)
         if is_messages:
             return 200, _message(Reply(text="ok"), n, model)

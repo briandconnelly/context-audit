@@ -76,6 +76,7 @@ for (const step of scenario.steps) {
     await Promise.all(pending);
     continue;
   }
+  if (step.tools !== undefined) scenario.tools = step.tools;
   const event = step.event ?? {};
   // JSON cannot carry what JSON.stringify rejects, so the scenario names it instead.
   if (event.poison === "cycle") {

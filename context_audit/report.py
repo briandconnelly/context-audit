@@ -17,14 +17,18 @@ from context_audit.features import FEATURES
 from context_audit.inventory import SKIP_REASONS, Source
 from context_audit.rules import Finding
 from context_audit.selftest import SelfTest
-from context_audit.state import COUNTER_NAMES, HOSTS
+from context_audit.state import COUNTER_NAMES, HOSTS, PI_COUNTERS
 
 NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}")  # used with fullmatch
 FINDING_ID = re.compile(r"^f-[0-9a-f]{12}$")
 SOURCE_ID = re.compile(r"^src-[0-9a-f]{8}$")
 SEVERITIES = ("high", "review")
 TOOL_RESULT_KIND = "tool_result"
-TOOL_SURFACES = {"PostToolUse": "tool_result", "PostToolUseFailure": "tool_error"}
+TOOL_SURFACES = {
+    "PostToolUse": "tool_result",
+    "PostToolUseFailure": "tool_error",
+    "ToolMetadata": "tool_metadata",
+}
 READ_KINDS = frozenset({"skill", "command", "agent", "hook_prompt"})
 
 # Probed behaviours; `context_audit.receipts` gives each a status from the probe's receipts.
@@ -52,6 +56,7 @@ PI_CAPABILITY_BEHAVIOURS = (
     "result-over-budget",
     "error",
     "resource-read",
+    "metadata",
     "owner-warning",
     "transcript-readback",
     "no-python-notice",
@@ -96,6 +101,10 @@ UNATTRIBUTED_OBSERVATIONS = (
 MCP_NOT_LISTED = (
     "MCP servers are counted but not started, so their tool descriptions were not scanned."
 )
+PI_METADATA_SCANNED = (
+    "During pi sessions, MCP tool descriptions and server instructions were scanned as they "
+    "appeared, including text that may not have reached the model."
+)
 LOG_TRIMMED = "The event log reached its size cap and its oldest records were removed."
 NAMES_NOTE = (
     "Names are third-party text and are shown only when they are short plain identifiers; "
@@ -119,7 +128,8 @@ DECIDER_UNUSABLE = (
 )
 FIXED_MESSAGES = frozenset(
     {SECOND_OPINION, DECIDER_UNUSABLE,
-     VOIDED_MESSAGE, TOTAL_UNKNOWN, NOTHING_OBSERVED, MCP_NOT_LISTED, LOG_TRIMMED, NAMES_NOTE,
+     VOIDED_MESSAGE, TOTAL_UNKNOWN, NOTHING_OBSERVED, MCP_NOT_LISTED, PI_METADATA_SCANNED,
+     LOG_TRIMMED, NAMES_NOTE,
      INVESTIGATE, CAPABILITY_SCOPE, CODEX_CAPABILITY, PI_CAPABILITY, VERSION_UNKNOWN,
      PI_CAPABILITY_SCOPE, PI_VERSION_UNKNOWN,
      NOT_FULLY_SCANNED, UNATTRIBUTED_OBSERVATIONS}
@@ -169,7 +179,7 @@ def pi_unverified_capability() -> list[dict]:
 
 
 def observation(counters: Mapping[str, int], malformed: int = 0, *, pi: bool = False) -> dict:
-    counts = {n: int(counters.get(n, 0)) for n in COUNTER_NAMES if pi or n != "nested_results"}
+    counts = {n: int(counters.get(n, 0)) for n in COUNTER_NAMES if pi or n not in PI_COUNTERS}
     unmatched = max(0, counts["calls_requested"] - counts["results_delivered"])
     return {**counts, "unmatched_requests": unmatched, "malformed_log_records": malformed,
             "total_results": "unknown"}  # fmt: skip
@@ -187,6 +197,8 @@ def well_formed(record: object) -> bool:
     if not isinstance(record, dict) or not isinstance(record.get("event"), str):
         return False
     if any(not isinstance(record.get(k), (str, type(None))) for k in _RECORD_STR_KEYS):
+        return False
+    if record["event"] == "ToolMetadata" and record.get("host") != "pi":
         return False
     if record.get("host") not in (None, *HOSTS):
         return False
@@ -233,11 +245,13 @@ def is_gap(record: Mapping) -> bool:
 
 
 def log_finding(record: Mapping) -> dict | None:
-    """A tool-result finding from the event log in closed form, or None if any value is
+    """A tool observation finding from the event log in closed form, or None if any value is
     not an expected ID or enumerated value."""
     surface = TOOL_SURFACES.get(record.get("event"))
     fid, sid = record.get("finding_id"), record.get("source_id")
     features, severity = record.get("features"), record.get("severity")
+    if surface == "tool_metadata" and record.get("host") != "pi":
+        return None
     if surface is None or not isinstance(fid, str) or not FINDING_ID.match(fid):
         return None
     if not isinstance(sid, str) or not SOURCE_ID.match(sid) or severity not in SEVERITIES:
@@ -314,8 +328,7 @@ def model_report(
         messages.append(CODEX_CAPABILITY if codex else CAPABILITY_SCOPE)
     if not codex and not pi and not claude_version_known:
         messages.append(VERSION_UNKNOWN)
-    # nested_results is present for pi only: a nested result is an observation too.
-    seen_any = obs["calls_requested"] or obs["results_delivered"] or obs.get("nested_results")
+    seen_any = any(obs.get(n) for n in ("calls_requested", "results_delivered", *PI_COUNTERS))
     if not seen_any:
         messages.append(NOTHING_OBSERVED)
     if unattributed:
@@ -324,6 +337,8 @@ def model_report(
         messages.append(NOT_FULLY_SCANNED)
     if counts["mcp_servers_not_listed"]:
         messages.append(MCP_NOT_LISTED)
+    if obs.get("metadata_items"):
+        messages.append(PI_METADATA_SCANNED)
     if trimmed:
         messages.append(LOG_TRIMMED)
     if items:

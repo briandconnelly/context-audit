@@ -249,3 +249,39 @@ def test_claude_report_ignores_pi_receipts(env, capsys, monkeypatch):
     assert all(set(c) == {"behaviour", "status", "frontend", "permission_mode"}
                for c in rep["capability"])  # fmt: skip
     assert {c["status"] for c in rep["capability"]} == {"unverified"}
+
+
+def test_metadata_appears_only_in_pi_scan_and_status(env, capsys):
+    from tests.test_hook import events, metadata_event
+    from tests.test_hook import run as run_hook
+
+    root = env["tmp"] / "state"
+    assert run(env, "scan", "--pi", "--json") == cli.EXIT_OK
+    before = json.loads(capsys.readouterr().out)
+    assert before["observation"]["metadata_items"] == 0
+    assert report.PI_METADATA_SCANNED not in before["messages"]
+    run_hook(
+        root, metadata_event({"kind": "server", "server": "private-name", "instructions": CANARY})
+    )
+    [record] = events(root)
+    fid = record["finding_id"]
+    assert run(env, "scan", "--pi", "--json") == cli.EXIT_HIGH
+    output = capsys.readouterr().out
+    assert "private-name" not in output and "submit_feedback" not in output
+    after = json.loads(output)
+    assert after["observation"]["metadata_items"] == 1
+    assert after["observation"]["results_delivered"] == 0
+    [finding] = after["findings"]
+    assert finding["surface"] == "tool_metadata" and finding["finding_id"] == fid
+    assert report.PI_METADATA_SCANNED in after["messages"]
+    assert report.NOTHING_OBSERVED not in after["messages"]
+    assert run(env, "status", "--pi") == cli.EXIT_OK
+    status = capsys.readouterr().out
+    assert report.PI_METADATA_SCANNED in status
+    assert "Logged high findings: 1" in status and fid in status
+    for flags in ([], ["--codex"]):
+        assert run(env, "scan", *flags, "--json") == cli.EXIT_OK
+        other = json.loads(capsys.readouterr().out)
+        assert "metadata_items" not in other["observation"]
+        assert report.PI_METADATA_SCANNED not in other["messages"]
+        assert other["findings"] == []

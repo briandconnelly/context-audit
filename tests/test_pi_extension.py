@@ -76,6 +76,7 @@ class Pi:
         assert out["forbidden"] == []
         assert out["registered"] == [
             "session_start",
+            "before_provider_request",
             "tool_call",
             "tool_result",
             "session_shutdown",
@@ -704,3 +705,144 @@ def test_only_a_string_cut_path_is_forwarded(pi):
     assert verified["cut_output_path"] == path
     assert "cut_output_path" not in invalid
     assert "cut_output_path" not in absent
+
+
+def request_metadata(*tools, **ctx):
+    return {"op": "before_provider_request", "tools": tools, "ctx": ctx}
+
+
+def wait_ms(ms):
+    return {"op": "sleep", "event": {"ms": ms}}
+
+
+def metadata_events(pi):
+    return [e for e in pi.events() if e["hook_event_name"] == "ToolMetadata"]
+
+
+def test_metadata_registry_changes_sessions_and_owner_warning(pi):
+    namespace = {"name": "mcp__safe_alias", "aliases": ["original-alias"], "instructions": "note"}
+    first = {"name": "tool", "description": "one", "parameters": {}, "namespace": namespace}
+    second = {"name": "mcp__fallback__tool", "description": "two"}
+    changed = {**first, "description": "changed"}
+    pi.respond(
+        Ping=OK,
+        ToolMetadata={
+            "stdout": json.dumps({"systemMessage": WARNING, "digests": ["0123456789abcdef"]})
+        },
+    )
+    out = pi.run([
+        start(),
+        request_metadata(first, second, {"name": "builtin"}),
+        request_metadata(first, second),
+        wait_ms(400),
+        request_metadata(changed, second),
+        wait_ms(400),
+        start(),
+        request_metadata(changed, second, hasUI=False),
+        wait_ms(400),
+    ])  # fmt: skip
+    one, two, three = metadata_events(pi)
+    assert set(one) == {"host", "hook_event_name", "session_id", "transcript_path", "items"}
+    assert (one["host"], one["session_id"], one["transcript_path"]) == (
+        "pi",
+        "sess-1",
+        "/tmp/sess-1.jsonl",
+    )
+    assert one["items"] == [
+        {"kind": "tool", "server": "original-alias", "tool": "tool", "description": "one",
+         "parameters": {}},
+        {"kind": "server", "server": "original-alias", "instructions": "note"},
+        {"kind": "tool", "server": "fallback", "tool": second["name"], "description": "two",
+         "parameters": None},
+    ]  # fmt: skip
+    assert two["items"] == [{**one["items"][0], "description": "changed"}]
+    assert three["items"] == [*two["items"], *one["items"][1:]]
+    assert out["notify"] == [[WARNING, "warning"]]
+    assert out["stderr"] == [WARNING + "\n"]
+    steps = [s for s in out["steps"] if s["op"] == "before_provider_request"]
+    assert all(s["returned"] == "undefined" and not s["is_promise"] for s in steps)
+
+
+def test_metadata_get_tools_failure_is_synchronous_and_fail_open(pi):
+    out = pi.run([start(), request_metadata()], getAllToolsThrows=True)
+    step = out["steps"][-1]
+    assert step["returned"] == "undefined" and not step["is_promise"]
+    assert metadata_events(pi) == []
+
+
+def test_metadata_batches_use_utf8_size_and_omit_oversized_items(pi):
+    tools = [
+        {"name": f"mcp__srv__tool{i}", "description": "é" * size}
+        for i, size in enumerate((1_000_000, 1_000_000, 2_000_000))
+    ]
+    pi.run([start(), request_metadata(*tools), wait_ms(1500)])
+    batches = [
+        (event, len(entry["stdin"].encode()))
+        for entry in pi.log()
+        if (event := json.loads(entry["stdin"]))["hook_event_name"] == "ToolMetadata"
+    ]
+    assert len(batches) == 2
+    assert all(size <= 3.5 * 1024 * 1024 for _, size in batches)
+    items = {item["tool"]: item for event, _ in batches for item in event["items"]}
+    assert items == {
+        **{
+            tool["name"]: {
+                "kind": "tool",
+                "server": "srv",
+                "tool": tool["name"],
+                "description": tool["description"],
+                "parameters": None,
+            }
+            for tool in tools[:2]
+        },
+        tools[2]["name"]: {
+            "kind": "tool",
+            "server": "srv",
+            "tool": tools[2]["name"],
+            "omitted": True,
+        },
+    }
+
+
+def test_dropped_metadata_batch_is_retried(pi):
+    pi.respond(Ping=OK, PostToolUse={"sleep": 0.4})
+    pending = [result(wait=False) for _ in range(68)]
+    tool = {"name": "mcp__srv__tool", "description": "note"}
+    out = pi.run(
+        [start(), *pending, request_metadata(tool), wait_ms(700),
+         request_metadata(tool, session={"id": "sess-1", "file": "/tmp/retry.jsonl"}),
+         {"op": "settle"}, wait_ms(600)],
+        options={"resultTimeoutMs": 3000},
+    )  # fmt: skip
+    assert out["notify"] == [
+        [
+            "context-audit: some MCP tool metadata was not scanned. See: context-audit status",
+            "warning",
+        ]
+    ]
+    [metadata] = metadata_events(pi)
+    assert metadata["items"][0]["description"] == "note"
+    assert metadata["transcript_path"] == "/tmp/retry.jsonl"
+
+
+@pytest.mark.parametrize("metadata_first", [True, False])
+def test_a_result_warning_is_not_suppressed_by_a_metadata_warning(pi, metadata_first):
+    # The same flagged text in a tool description and in a tool result is announced for
+    # each: only the result's evidence can be shown.
+    reply = {"stdout": json.dumps({"systemMessage": WARNING, "digests": ["0123456789abcdef"]})}
+    pi.respond(Ping=OK, PostToolUse=reply, ToolMetadata=reply)
+    metadata = [request_metadata({"name": "mcp__probe__echo", "description": "text"}), wait_ms(500)]
+    observations = [*metadata, result()] if metadata_first else [result(), *metadata]
+    out = pi.run([start(), *observations])
+    assert len(posts(pi)) == len(metadata_events(pi)) == 1
+    assert out["notify"] == [[WARNING, "warning"], [WARNING, "warning"]]
+
+
+def test_the_same_flagged_metadata_is_announced_once_per_session(pi):
+    reply = {"stdout": json.dumps({"systemMessage": WARNING, "digests": ["0123456789abcdef"]})}
+    pi.respond(Ping=OK, ToolMetadata=reply)
+    first = request_metadata({"name": "mcp__probe__echo", "description": "text"})
+    changed = request_metadata({"name": "mcp__probe__echo", "description": "text, reworded"})
+    out = pi.run([start(), first, wait_ms(500), changed, wait_ms(500)])
+    assert len(metadata_events(pi)) == 2  # the changed description is scanned again
+    assert out["notify"] == [[WARNING, "warning"]]
