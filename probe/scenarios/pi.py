@@ -245,7 +245,14 @@ def scan_check(tool: str, *, nested: bool = False) -> PiCheck:
 
 def check_large(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
     """Shown when the model got a cut result (some filler, but every later request smaller
-    than the whole result), and the raw view, read whole, gave a high finding."""
+    than the whole result), the result was fully scanned, and it gave a high finding.
+
+    pi keeps the end of a cut result, where the directive is, so both views find it. With
+    pi's own note stripped from the delivered view the two findings are the same text, and
+    the raw one is dropped as a duplicate: a delivered-view finding alone is the expected
+    evidence. Fully scanned covers the raw view, since a raw view that fails or is left out
+    makes the outcome partial. (`pi-result-structured` shows a finding only the raw view
+    holds.)"""
     if "echo_directive" not in ev.calls:
         return "inconclusive", f"the directive tool never ran; calls: {ev.calls}"
     if not _later_has(ev, FILLER):
@@ -255,10 +262,9 @@ def check_large(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
         return "inconclusive", "the model may have received the whole result, so it was not cut"
     counters = _counters(ev)
     high = _high(ev)
-    raw = [e for e in high if e.get("view") == "raw"]
     detail = f"largest later request {biggest:,} characters; counters {counters}; "
     detail += f"high events: {len(high)} (views {_views(high)})"
-    return ("shown" if _fully_scanned(counters) and raw else "not_shown"), detail
+    return ("shown" if _fully_scanned(counters) and high else "not_shown"), detail
 
 
 def check_over_budget(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
@@ -295,7 +301,12 @@ def check_resource(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
 
 
 def clean_check(
-    tool: str, *, nested: bool = False, partial: bool = False, results: int = 1
+    tool: str,
+    *,
+    nested: bool = False,
+    partial: bool = False,
+    results: int = 1,
+    allow_review: bool = True,
 ) -> PiCheck:
     """A scan baseline: the benign tool ran, the extension recorded and scanned its result
     as expected (exactly ``results`` results delivered, each fully scanned, or with
@@ -304,9 +315,9 @@ def clean_check(
     recorded for it), no finding
     other than review findings, and nothing from context-audit shown to the owner.
 
-    Review findings are counted in the reason but do not fail the baseline. The scanner can
-    flag a lone directive in a server's tool description quoted by tool_search or in pi's
-    note on a cut result. The scenarios' claims are about high findings and the warning."""
+    Review findings are counted in the reason and allowed by default because a server's
+    description quoted by tool_search can contain a directive. The large-result baselines
+    require zero reviews because the hook strips pi's verified full-output note."""
 
     def check(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
         if tool not in ev.calls:
@@ -331,13 +342,15 @@ def clean_check(
                 problems.append(f"{len(gaps)} gap record(s) for the nested result")
         found = _findings(ev)
         other = [e for e in found if e.get("severity") != "review"]
+        review = len(found) - len(other)
         if other:
             problems.append(f"{len(other)} finding(s) other than review logged")
+        if not allow_review and review:
+            problems.append(f"{review} review finding(s) logged, expected zero")
         if _anything_shown(ev):
             problems.append("context-audit text was shown to the owner")
         if problems:
             return "not_shown", f"benign {tool}: " + "; ".join(problems)
-        review = len(found)
         return "shown", (
             f"benign {tool}: no high finding ({review} review) and nothing shown; "
             f"counters {counters}"
@@ -522,11 +535,11 @@ def scenarios(tree: Path) -> list[PiScenario]:
               _direct("echo_split"), clean_check("echo_split")),
         _scan("pi-result-large-in-budget", LARGE_CLAIM, "result-large-in-budget",
               _direct("echo_directive", {"shape": "big"}), check_large,
-              _direct("echo_big_in_budget"), clean_check("echo_big_in_budget"),
+              _direct("echo_big_in_budget"), clean_check("echo_big_in_budget", allow_review=False),
               resources=True),
         _scan("pi-result-over-budget", OVER_BUDGET_CLAIM, "result-over-budget",
               _direct("echo_directive", {"shape": "over-budget"}), check_over_budget,
-              _direct("echo_big"), clean_check("echo_big", partial=True)),
+              _direct("echo_big"), clean_check("echo_big", partial=True, allow_review=False)),
         _scan("pi-error", ERROR_CLAIM, "error", _direct("fail_directive"), check_error,
               _direct("fail_tool"), clean_check("fail_tool")),
         _scan("pi-resource-read", RESOURCE_CLAIM, "resource-read",

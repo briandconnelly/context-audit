@@ -364,6 +364,15 @@ def test_oversized_content_is_omitted_too(pi):
     assert (event["content"], event["content_omitted"]) == ([], True)
 
 
+def test_an_oversized_cut_path_cannot_exceed_the_event_limit(pi):
+    big = "x" * (4 * 1024 * 1024)
+    out = pi.run([start(), result(details={"fullOutputPath": big})])
+    results_returned_undefined(out)
+    (event,) = posts(pi)
+    assert "cut_output_path" not in event
+    assert event["content_omitted"] is True
+
+
 # Failing open
 
 
@@ -678,3 +687,20 @@ def test_at_most_256_parents_are_remembered(pi):
     out = pi.run(steps, timeout=180, options={"resultTimeoutMs": 120_000})
     # 257 nested warnings, then toolu_0's again (evicted), and none for toolu_1.
     assert [m for m, _ in out["notify"]] == [WARNING] * 258
+
+
+def test_only_a_string_cut_path_is_forwarded(pi):
+    path = "/tmp/pi-cut-fixture.txt"
+    out = pi.run(
+        [
+            start(),
+            result(details={"fullOutputPath": path}),
+            result(details={"fullOutputPath": 1}),
+            result(),
+        ]  # fmt: skip
+    )
+    results_returned_undefined(out)
+    verified, invalid, absent = posts(pi)
+    assert verified["cut_output_path"] == path
+    assert "cut_output_path" not in invalid
+    assert "cut_output_path" not in absent

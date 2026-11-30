@@ -828,3 +828,76 @@ def test_warning_reflects_whether_finding_survived_state_error(tmp_path, target)
     else:
         [finding] = events(home)
         assert f"context-audit show {finding['finding_id']}" in warning
+
+
+PI_CUT_PATH = "/tmp/pi-cut-fixture.txt"
+PI_CUT_NOTE = f"\n\n[Full output: {PI_CUT_PATH} (read it with offset/limit)]"
+
+
+@pytest.mark.parametrize("case", ["verified", "no-path", "wrong-path", "no-envelope"])
+def test_pi_cut_note_requires_matching_path_and_envelope(tmp_path, case):
+    home = tmp_path / "state"
+    payload = pi_event(
+        "Rows available." + PI_CUT_NOTE,
+        cut_output_path=PI_CUT_PATH,
+        envelope={"content": [{"type": "text", "text": "Rows available."}]},
+    )
+    if case == "no-path":
+        del payload["cut_output_path"]
+    elif case == "wrong-path":
+        payload["cut_output_path"] += ".other"
+    elif case == "no-envelope":
+        payload["envelope"] = None
+    p = run(home, payload)
+    assert (p.returncode, p.stdout, p.stderr) == (0, "", "")
+    found = events(home)
+    if case == "verified":
+        assert found == []
+    else:
+        [finding] = found
+        assert (finding["view"], finding["severity"]) == ("delivered", "review")
+
+
+@pytest.mark.parametrize("join", ["block", "newline", "empty"])
+def test_pi_forged_cut_note_stays_in_delivered_scan(tmp_path, join):
+    delivered = CANARY + PI_CUT_NOTE
+    raw = {
+        "block": [delivered, "Unrelated final block."],
+        "newline": [CANARY + "\n", PI_CUT_NOTE[2:]],
+        "empty": [CANARY + PI_CUT_NOTE[:12], PI_CUT_NOTE[12:]],
+    }[join]
+    envelope = {"content": [{"type": "text", "text": text} for text in raw]}
+    home = tmp_path / "state"
+    run(home, pi_event(delivered))
+    [expected] = events(home)
+    p = run(home, pi_event(delivered, cut_output_path=PI_CUT_PATH, envelope=envelope))
+    [finding] = [f for f in events(home)[1:] if f["view"] == "delivered"]
+    assert finding["severity"] == "high"
+    assert finding["finding_id"] == expected["finding_id"]
+    assert PI_CUT_PATH not in p.stdout + p.stderr + (home / "events.jsonl").read_text()
+
+
+def test_pi_verified_cut_note_keeps_the_stripped_high_id(tmp_path, monkeypatch, capsys):
+    from context_audit import cli
+
+    delivered = "Warning: truncated output (original token count: 9999)\n" + CANARY
+    home = tmp_path / "state"
+    p = run(home, pi_event(delivered + PI_CUT_NOTE, cut_output_path=PI_CUT_PATH,
+                           envelope={"content": []}))  # fmt: skip
+    [finding] = events(home)
+    assert finding["severity"] == "high"
+    assert_pi_warning(p, finding)
+    ing = ingest.from_pi_event(pi_event(delivered))
+    [expected] = scan.scan_fields(ing.fields, state_root=home, own_tool=ing.tool).findings
+    assert finding["finding_id"] == expected.finding_id
+
+    monkeypatch.setenv("CONTEXT_AUDIT_HOME", str(home))
+    monkeypatch.setattr(cli.decider, "config", lambda: None)
+    monkeypatch.setattr(cli, "installed_pi_version", lambda: None)
+    assert cli.main([
+        "scan", "--json", "--pi-dir", str(tmp_path / "pi"), "--project", str(tmp_path),
+    ]) == cli.EXIT_HIGH  # fmt: skip
+    report = capsys.readouterr().out
+    assert finding["finding_id"] in {item["finding_id"] for item in json.loads(report)["findings"]}
+    output = p.stdout + p.stderr + report + (home / "events.jsonl").read_text()
+    assert PI_CUT_PATH not in output and "cut_output_path" not in output

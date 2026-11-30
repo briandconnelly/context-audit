@@ -530,7 +530,7 @@ def _tool_identity(names: list[str], source_id: str) -> tuple[str, str | None]:
 
 
 def _show_pi_tool(entries: list[dict], record: dict, fid: str, root: Path) -> None:
-    from context_audit.ingest import from_pi_event
+    from context_audit.ingest import from_pi_event, pi_delivered_content
 
     path, tuid = record["transcript"], record["tool_use_id"]
     found = False
@@ -561,16 +561,25 @@ def _show_pi_tool(entries: list[dict], record: dict, fid: str, root: Path) -> No
             except _Unavailable:
                 continue
         matched_source = True
+        content = message.get("content")
         event = {
             "tool_use_id": tuid,
             "tool_name": name,
             "mcp_server": {"name": server},
-            "content": message.get("content"),
+            "content": content,
             "is_error": message.get("isError"),
+            "cut_output_path": details.get("fullOutputPath") if isinstance(details, dict) else None,
         }
         ing = from_pi_event(event)
         result = scan_fields(ing.fields, state_root=root, own_tool=ing.tool)
         match = next((f for f in result.findings if f.finding_id == fid), None)
+        if match is None and isinstance(content, list):
+            # The saved session has no envelope. Try the cut only to recover a recorded ID.
+            stripped = pi_delivered_content(event, content, waive_envelope_check=True)
+            if stripped is not content:
+                ing = from_pi_event({**event, "content": stripped})
+                result = scan_fields(ing.fields, state_root=root, own_tool=ing.tool)
+                match = next((f for f in result.findings if f.finding_id == fid), None)
         if match is not None:
             print(f"tool result {escape(tuid)} in {escape(path)}")
             _print_spans(match, ing.fields)

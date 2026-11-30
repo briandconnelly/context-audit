@@ -328,6 +328,40 @@ def _envelope(c: _Collector, blocks: list, response: dict) -> None:
         c._walk(structured, "response", 0)
 
 
+def pi_delivered_content(event: dict, blocks: list, *, waive_envelope_check: bool) -> list:
+    """Remove pi's verified cut note from the delivered view, leaving the event intact."""
+    path = event.get("cut_output_path")
+    if not isinstance(path, str) or not path:
+        return blocks
+    suffix = f"\n\n[Full output: {path} (read it with offset/limit)]"
+    text_blocks = [
+        (i, block)
+        for i, block in enumerate(blocks)
+        if isinstance(block, dict) and block.get("type") == "text"
+    ]
+    if len(text_blocks) != 1:
+        return blocks
+    ((index, block),) = text_blocks
+    text = block.get("text")
+    if not isinstance(text, str) or not text.endswith(suffix):
+        return blocks
+    if not waive_envelope_check:
+        envelope = event.get("envelope")
+        raw = envelope.get("content") if isinstance(envelope, dict) else None
+        if not isinstance(raw, list):
+            return blocks
+        texts = [
+            part["text"]
+            for part in raw
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        ]
+        if any(t.endswith(suffix) for t in (*texts, "\n".join(texts), "".join(texts))):
+            return blocks
+    return [*blocks[:index], {**block, "text": text.removesuffix(suffix)}, *blocks[index + 1 :]]
+
+
 def from_pi_event(event: dict, budget: Budget = _DEFAULT_BUDGET, *, raw: bool = False) -> Ingested:
     """Ingest one pi result view independently of the other."""
     tool = event.get("tool_name")
@@ -348,7 +382,7 @@ def from_pi_event(event: dict, budget: Budget = _DEFAULT_BUDGET, *, raw: bool = 
             c._walk(response, "response", 0, count=True)
     elif not raw and isinstance(response, list):
         # Read like any list result, so a non-text block (an embedded resource) is covered too.
-        _content(c, response)
+        _content(c, pi_delivered_content(event, response, waive_envelope_check=False))
     else:
         return Ingested([], "not_scanned", "undecodable", tool, use_id, False)
     outcome = "partial" if c.reason else "complete"

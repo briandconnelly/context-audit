@@ -627,3 +627,26 @@ def test_pi_delivered_ingest_reads_blocks_like_a_list_result_and_expands_json():
         ("content[1].text$.#0", "one", "tool_error"),
         ("content[2].text", "two", "tool_error"),
     ]
+
+
+def test_pi_cut_removes_only_the_exact_suffix_and_keeps_following_blocks():
+    from context_audit.ingest import from_pi_event
+
+    path = "/tmp/pi-cut.txt"
+    note = f"\n\n[Full output: {path} (read it with offset/limit)]"
+    kept = "Warning: truncated output\n\nRows…20 chars truncated…more"
+    event = {
+        "cut_output_path": path,
+        "content": [
+            {"type": "text", "text": kept + note},
+            {"type": "image", "data": "YQ==", "mimeType": "image/png"},
+            {"type": "resource", "resource": {"text": "embedded"}},
+        ],
+        "envelope": {"content": [{"type": "text", "text": "Raw rows"}]},
+    }
+    assert [(f.locator, f.text) for f in from_pi_event(event).fields] == [
+        ("content[0].text", kept),
+        ("content[2].resource.text", "embedded"),
+    ]
+    assert event["content"][0]["text"] == kept + note
+    assert [f.text for f in from_pi_event(event, raw=True).fields] == ["Raw rows"]
