@@ -15,6 +15,7 @@ from context_audit.hook import SYSTEM_MESSAGE
 from context_audit.receipts import RECEIPT_STATUSES, read_receipts
 from context_audit.report import PI_CAPABILITY_BEHAVIOURS, PI_EXPOSURES, PI_FRONTENDS
 from probe import __main__ as cli
+from probe import pi_runner
 from probe.fake_mcp import DIRECTIVE
 from probe.pi_runner import PiEvidence
 from probe.sandbox import Completed
@@ -513,3 +514,89 @@ def test_the_instructions_check_rejects_a_warning_sent_to_the_model(tmp_path):
     assert got[0] == "not_shown", got
     alone = pi.check_metadata_instructions(evidence(tmp_path / "c", requests=[request(0)], **kw))
     assert alone[0] == "inconclusive", alone
+
+
+# A tool another extension registered
+
+
+def offering(*names: str) -> list[dict]:
+    first = request(0)
+    first["body"]["tools"] = [{"name": n} for n in names]
+    return [first, request(1)]
+
+
+def proxy_evidence(tmp_path: Path, *names: str, show: dict | None = None, **kw) -> PiEvidence:
+    kw.setdefault("calls", [pi.PROXY_DIRECTIVE])
+    kw.setdefault("events", [high()])
+    kw.setdefault("counters", {"results_delivered": 1, "fully_scanned": 1})
+    ev = evidence(tmp_path, requests=offering(*names), **kw)
+    if show is not None:
+        (tmp_path / "show.json").write_text(json.dumps(show))
+    return ev
+
+
+SHOWN = {"exit": 0, "stdout": f"  body: >>>{DIRECTIVE}<<<\n", "stderr": ""}
+
+
+@pytest.mark.parametrize(
+    ("replaced", "names", "expected"),
+    [
+        (False, ("read", "proxy_lookup", "mcp__probe__echo_text"), "shown"),
+        (False, ("read", "proxy_lookup"), "inconclusive"),  # pi's MCP support was not loaded
+        (False, ("read", "mcp__probe__echo_text"), "inconclusive"),  # the fixture was not
+        (True, ("read", "proxy_lookup"), "shown"),
+        (True, ("read", "proxy_lookup", "mcp__probe__echo_text"), "inconclusive"),
+    ],
+)
+def test_proxy_check_needs_pi_set_up_as_the_scenario_claims(tmp_path, replaced, names, expected):
+    ev = proxy_evidence(tmp_path, *names, show=SHOWN)
+    assert pi.proxy_check(replaced=replaced)(ev)[0] == expected
+
+
+def test_proxy_check_needs_the_scan_and_the_readback(tmp_path):
+    names = ("proxy_lookup", "mcp__probe__echo_text")
+    check = pi.proxy_check(replaced=False)
+    assert check(proxy_evidence(tmp_path / "a", *names, show=SHOWN))[0] == "shown"
+    unscanned = proxy_evidence(tmp_path / "b", *names, show=SHOWN, events=[],
+                               counters={"calls_requested": 1})  # fmt: skip
+    assert check(unscanned)[0] == "not_shown"
+    never_ran = proxy_evidence(tmp_path / "c", *names, show=SHOWN, calls=[pi.PROXY_PLAIN])
+    assert check(never_ran)[0] == "inconclusive"
+    unavailable = {"exit": 4, "stdout": "evidence unavailable: x\n", "stderr": ""}
+    assert check(proxy_evidence(tmp_path / "d", *names, show=unavailable))[0] == "not_shown"
+    assert check(proxy_evidence(tmp_path / "e", *names))[0] == "inconclusive"  # show never ran
+
+
+def test_the_proxy_scenarios_load_the_fixture_each_way():
+    every = {s.name: s for s in pi.scenarios(Path("/tree"))}
+    beside, replaced = every["pi-result-extension-tool"], every["pi-mcp-replacement"]
+    assert (beside.proxy, replaced.proxy) == pi_runner.PROXY_MODES
+    for s in (beside, replaced):
+        assert s.baseline is not None and s.baseline.proxy == s.proxy and s.after is not None
+        [call] = s.script[0].tool_calls
+        assert (call.name, call.input) == (pi_runner.PROXY_TOOL, {"which": "directive"})
+    assert all(s.proxy is None for name, s in every.items() if s not in (beside, replaced))
+    assert pi_runner.PROXY.is_file()
+
+
+@pytest.mark.parametrize("mode", pi_runner.PROXY_MODES)
+def test_make_agent_loads_the_proxy_fixture_with_the_run_s_texts(tmp_path, mode):
+    agent, counter = tmp_path / "agent", tmp_path / "calls.jsonl"
+    error = pi_runner.make_agent(pi_runner.sandbox(tmp_path / "box"), agent, "http://127.0.0.1:1",
+                                 exposure="direct", counter=counter, tree=None, resources=False,
+                                 state=tmp_path / "state", proxy=mode)  # fmt: skip
+    assert error is None
+    assert (agent / "extensions" / "proxy.ts").read_text() == pi_runner.PROXY.read_text()
+    assert json.loads((agent / "probe-proxy.json").read_text()) == {
+        "counter": str(counter),
+        "replace_mcp": mode == "replace-mcp",
+        "texts": {"directive": DIRECTIVE, "plain": pi_runner.PROXY_PLAIN},
+    }
+
+
+def test_make_agent_loads_no_second_extension_by_default(tmp_path):
+    agent = tmp_path / "agent"
+    pi_runner.make_agent(pi_runner.sandbox(tmp_path / "box"), agent, "http://127.0.0.1:1",
+                         exposure="direct", counter=tmp_path / "c", tree=None, resources=False,
+                         state=tmp_path / "state")  # fmt: skip
+    assert not (agent / "extensions").exists() and not (agent / "probe-proxy.json").exists()

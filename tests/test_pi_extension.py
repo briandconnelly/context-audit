@@ -165,6 +165,103 @@ def test_each_covered_tool_is_sent_to_the_hook(pi, name):
     assert {e.get("tool_name") for e in pi.events()} == {None, name}
 
 
+def test_the_cli_knows_the_same_pi_mcp_tools_as_the_extension():
+    from context_audit.ingest import PI_MCP_TOOLS
+
+    listed = re.search(r"const COVERED = new Set\(\[(.*?)\]\)", EXTENSION.read_text(), re.S)
+    assert listed is not None
+    assert set(re.findall(r'"([^"]+)"', listed[1])) == PI_MCP_TOOLS
+
+
+# Tools another extension registered
+
+
+def tool(name, source="extension", **fields):
+    info = {"path": f"/x/{name}.ts", "source": source, "scope": "user", "origin": "top-level"}
+    return {"name": name, "description": "", "parameters": {}, "sourceInfo": info, **fields}
+
+
+@pytest.mark.parametrize("source", ["extension", "sdk", "npm:pi-mcp-adapter"])
+def test_a_tool_pi_does_not_ship_is_sent_to_the_hook(pi, source):
+    tools = [tool("proxy_lookup", source), tool("read", "builtin")]
+    out = pi.run([start(), call("proxy_lookup"), result("proxy_lookup")], tools=tools)
+    results_returned_undefined(out)
+    kinds = sorted(e["hook_event_name"] for e in pi.events())
+    assert kinds == ["Ping", "PostToolUse", "PreToolUse"]
+
+
+def test_a_tool_pi_does_not_ship_gets_no_mcp_server_and_no_cut_path(pi):
+    details = {"server": "probe", "fullOutputPath": "/tmp/full.txt"}
+    steps = [start(), call("proxy_lookup"), result("proxy_lookup", details=details)]
+    pi.run(steps, tools=[tool("proxy_lookup")])
+    assert posts(pi) == [
+        {
+            "host": "pi",
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-1",
+            "transcript_path": "/tmp/sess-1.jsonl",
+            "tool_use_id": "toolu_x",
+            "parent_tool_use_id": None,
+            "tool_name": "proxy_lookup",
+            "is_error": False,
+            "content": [{"type": "text", "text": "hello"}],
+            "envelope": {"content": [{"type": "text", "text": "hello"}]},
+        }
+    ]
+    [pre] = [e for e in pi.events() if e["hook_event_name"] == "PreToolUse"]
+    assert "mcp_server" not in pre
+
+
+def test_an_extension_that_replaces_a_tool_pi_ships_is_sent_to_the_hook(pi):
+    pi.run([start(), call("read"), result("read")], tools=[tool("read", "extension")])
+    assert [e["tool_name"] for e in posts(pi)] == ["read"]
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [tool("read", "builtin"), tool("bash", "builtin")],
+        [{"name": "read"}, {"name": "bash", "sourceInfo": None}],
+        [{"name": "read", "sourceInfo": {"source": 7}}, {"name": "bash", "sourceInfo": {}}],
+        [],
+    ],
+)
+def test_a_tool_pi_ships_or_of_unknown_origin_never_runs_the_launcher(pi, tools):
+    out = pi.run([call("read"), result("bash")], options={}, tools=tools)
+    results_returned_undefined(out)
+    assert pi.started() == 0
+
+
+def test_a_tool_is_not_covered_by_origin_when_the_registry_cannot_be_read(pi):
+    out = pi.run([call("proxy_lookup"), result("proxy_lookup")], options={},
+                 getAllToolsThrows=True)  # fmt: skip
+    results_returned_undefined(out)
+    assert pi.started() == 0
+
+
+def test_a_result_is_sent_when_its_tool_left_the_registry_during_the_call(pi):
+    gone = {**result("proxy_lookup"), "tools": []}
+    pi.run([start(), call("proxy_lookup"), gone], tools=[tool("proxy_lookup")])
+    assert [e["tool_name"] for e in posts(pi)] == ["proxy_lookup"]
+
+
+def test_a_result_is_sent_when_its_tool_was_registered_during_the_call(pi):
+    late = {**result("proxy_lookup"), "tools": [tool("proxy_lookup")]}
+    pi.run([start(), call("proxy_lookup"), late], tools=[])
+    assert [e["hook_event_name"] for e in pi.events()] == ["Ping", "PostToolUse"]
+
+
+def test_a_call_remembered_as_covered_is_forgotten_with_its_session(pi):
+    steps = [start(), call("proxy_lookup"), {**start(), "tools": []}, result("proxy_lookup")]
+    pi.run(steps, tools=[tool("proxy_lookup")])
+    assert posts(pi) == []
+
+
+def test_an_mcp_tool_keeps_its_server_whatever_registered_it(pi):
+    pi.run([start(), result()], tools=[tool("mcp__probe__echo")])
+    assert posts(pi)[0]["mcp_server"] == {"name": "probe"}
+
+
 # The exact events
 
 

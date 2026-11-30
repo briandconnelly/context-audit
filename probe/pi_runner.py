@@ -34,6 +34,11 @@ from probe.stub import Reply, Stub
 
 REPO = Path(__file__).resolve().parent.parent
 SERVER = Path(__file__).resolve().parent / "fake_mcp.py"
+PROXY = Path(__file__).resolve().parent / "pi_extensions" / "proxy.ts"
+PROXY_TOOL = "proxy_lookup"
+PROXY_PLAIN = "Results: 3 rows."
+# How a run loads the proxy fixture: beside pi's MCP support, or in place of it.
+PROXY_MODES = ("beside-mcp", "replace-mcp")
 BUILDER = REPO / "scripts" / "build-release-tree.py"
 PROMPT = "run the probe"
 MODEL = "probe/probe-model"
@@ -128,8 +133,11 @@ def make_agent(
     resources: bool,
     state: Path,
     metadata: str | None = None,
+    proxy: str | None = None,
 ) -> str | None:
-    """Write a fresh agent directory and install ``tree`` as a pi package; an error, or None."""
+    """Write a fresh agent directory and install ``tree`` as a pi package; an error, or None.
+
+    ``proxy`` (one of PROXY_MODES) also loads the proxy fixture as a second extension."""
     agent.mkdir(parents=True)
     provider = {"baseUrl": stub_url, "api": "anthropic-messages", "apiKey": SYNTHETIC_KEY,
                 "models": [{"id": "probe-model"}]}  # fmt: skip
@@ -141,6 +149,14 @@ def make_agent(
         args.extend(("--metadata", metadata))
     server = {"command": sys.executable, "args": args, "exposure": exposure}
     (agent / "mcp.json").write_text(json.dumps({"mcpServers": {"probe": server}}))
+    if proxy is not None:
+        from probe.fake_mcp import DIRECTIVE
+
+        (agent / "extensions").mkdir()
+        shutil.copy(PROXY, agent / "extensions" / PROXY.name)
+        config = {"counter": str(counter), "replace_mcp": proxy == "replace-mcp",
+                  "texts": {"directive": DIRECTIVE, "plain": PROXY_PLAIN}}  # fmt: skip
+        (agent / "probe-proxy.json").write_text(json.dumps(config))
     if tree is None:
         return None
     done = box.run([pi_launcher(), "install", str(tree)], cwd=agent, timeout=120,
@@ -268,6 +284,7 @@ def run_pi(
     tree: Path | None,
     resources: bool = False,
     metadata: str | None = None,
+    proxy: str | None = None,
     path: str | None = None,
     timeout: float = 120,
 ) -> PiEvidence:
@@ -283,7 +300,8 @@ def run_pi(
     extra = {"PATH": path} if path is not None else {}
     with Stub(list(script), run_dir / "requests.jsonl") as stub:
         error = make_agent(box, agent, stub.url, exposure=exposure, counter=counter, tree=tree,
-                           resources=resources, state=state, metadata=metadata)  # fmt: skip
+                           resources=resources, state=state, metadata=metadata,
+                           proxy=proxy)  # fmt: skip
         env = _env(agent, state, extra)
         argv = [pi_launcher(), "--offline", "--model", MODEL]
         raw, rpc = b"", []

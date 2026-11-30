@@ -222,3 +222,43 @@ def test_show_metadata_preserves_fallback_to_an_older_usable_record(tmp_path, mo
     monkeypatch.setattr(cli, "_is_terminal", lambda: True)
     assert cli.main(["show", "--pi", finding["finding_id"]]) == cli.EXIT_OK
     assert "tool result toolu_1" in capsys.readouterr().out
+
+
+def test_pi_show_rejects_a_saved_mcp_result_that_names_another_server(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "state"
+    transcript = tmp_path / "session.jsonl"
+    event = pi_event(CANARY, transcript_path=str(transcript))
+    row = saved_result(event, details={"server": "another"})
+    transcript.write_text(json.dumps(row) + "\n")
+    run(home, event)
+    [finding] = events(home)
+
+    monkeypatch.setenv("CONTEXT_AUDIT_HOME", str(home))
+    monkeypatch.setattr(cli, "_is_terminal", lambda: True)
+    assert cli.main(["show", "--pi", finding["finding_id"]]) == cli.EXIT_UNAVAILABLE
+    expected = "the tool in the transcript does not match the recorded source"
+    assert capsys.readouterr().out == f"evidence unavailable: {expected}\n"
+
+
+@pytest.mark.parametrize(
+    "details",
+    [{}, {"server": "its-own-field"}, {"fullOutputPath": "/its/own/path"}, None],
+)
+def test_pi_show_reads_back_a_tool_that_is_not_mcp(tmp_path, monkeypatch, capsys, details):
+    """A tool another extension registered is recorded by name alone, whatever its details."""
+    home = tmp_path / "state"
+    transcript = tmp_path / "session.jsonl"
+    event = pi_event(CANARY, transcript_path=str(transcript), tool_name="proxy_lookup")
+    del event["mcp_server"]
+    row = saved_result({**event, "mcp_server": {"name": None}}, details=details)
+    transcript.write_text(json.dumps(row) + "\n")
+    run(home, event)
+    [finding] = events(home)
+
+    monkeypatch.setenv("CONTEXT_AUDIT_HOME", str(home))
+    monkeypatch.setattr(cli, "_is_terminal", lambda: True)
+    assert cli.main(["show", "--pi", finding["finding_id"]]) == cli.EXIT_OK
+    output = capsys.readouterr().out
+    assert CANARY in output.replace(">>>", "").replace("<<<", "")
