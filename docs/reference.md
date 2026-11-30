@@ -131,14 +131,19 @@ Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventor
   A warning is for the owner only: it appears on screen in the interactive terminal and on standard error in print and JSON modes, and nothing is sent to the model.
   A scan that has not finished within five seconds of the result arriving is abandoned so the result is not held up, as is one that arrives while 64 others are waiting; the first time this happens in a session the extension says that some tool results were not scanned.
   If no Python 3.13 or newer is on `PATH`, or the hook cannot be run at all, the extension says so once and scans nothing in that session.
-- pi capability entries are all `unverified`: pi support has no probe receipts yet.
+- pi capability entries come from pi probe receipts (see Capability below); each names a pi frontend (`tui`, `rpc`, `print`, or `json`) and MCP exposure (`codemode`, `deferred`, or `direct`) in place of Claude Code's frontend and permission mode.
+  pi's behaviours are its own list: `result-text`, `result-structured`, `result-split`, `result-large-in-budget`, `result-over-budget`, `error`, `resource-read` (a `read_mcp_resource` result), `owner-warning` (the warning reached you in that frontend and was in no request to the model), `transcript-readback` (`show --pi` printed the finding from pi's session file), and `no-python-notice`.
+  Claude Code's `direct-message` and `notification` are not on it: pi has no model note and no hook terminal sequence.
+  With no matching pi receipt, every entry is `unverified` and the report says so.
 
 `scan` and `status` report coverage as three separate statements, never merged:
 
 - **Self-test**, per entry point; a failure voids the negative claims for that entry point, and its positive findings stand.
-- **Capability**, per probed behaviour: `shown`, `not_shown`, `inconclusive`, or `unverified`, each for one frontend (`terminal` or `headless`) and permission mode (`default` or `pre-allowed`).
-  A behaviour counts as shown only from a receipt that matches the installed Claude Code version, this plugin's version, and the digest of this build's runtime files (`context_audit/*.py`, `hooks/hooks.json`, `bin/*`); a receipt from any other build reads `unverified`.
-  Receipts are written by the development probe (`CONTEXT_AUDIT_HOME=<state dir> uv run python -m probe --receipts`); a fresh install has none, so every behaviour reads `unverified`.
+- **Capability**, per probed behaviour: `shown`, `not_shown`, `inconclusive`, or `unverified`, each for one frontend (`terminal` or `headless`) and permission mode (`default` or `pre-allowed`) in Claude Code, or one frontend and MCP exposure in pi.
+  A behaviour counts as shown only from a receipt for the same host that matches its installed version (`claude --version` or `pi --version`, each asked for with a two-second limit), this plugin's version, and the digest of this build's runtime files (`context_audit/*.py`, `hooks/hooks.json`, `bin/*`, the pi manifest `package.json`, and the pi extension `extensions/*.ts`); a receipt from any other build reads `unverified`.
+  In an installed wheel, which carries hooks and launchers but not the pi files, those two are hashed as missing, so a receipt taken on a plugin directory or release tree does not match a wheel's `context-audit`.
+  Receipts are written by the development probe (`CONTEXT_AUDIT_HOME=<state dir> uv run python -m probe --receipts`, with `--host pi` for pi); a fresh install has none, so every behaviour reads `unverified`.
+  `receipts.json` holds receipts for both hosts, each naming its `host`; one written before receipts named a host reads as a Claude Code receipt.
 - **Observation**, as counts: calls requested, results delivered to the hook, and results fully, partly, and not scanned.
   For pi, results of calls made inside a `codemode` script are counted separately as `nested_results`.
   The total number of tool results is unknown, and zero events means nothing was observed, not that anything is clean.
@@ -147,6 +152,10 @@ What the probe showed, for Claude Code 2.1.330 and plugin 0.0.0, is in [the prob
 In short: text, structured, and split results and tool errors reach the hook and are scanned; a 140,000-character result was fully scanned, but its filler was chosen to fit the time budget, so that receipt says nothing about large results of other text; and a result over the byte budget is partly scanned and logged as a gap; the on-screen message was seen on a terminal in the default permission mode; and `show` read a result back from the transcript.
 Not probed, so not claimed: auto mode and headless delivery of messages, long error strings, and any hook event that did not fire; the full list is under "Not probed" in the same document.
 Auto mode is the interactive default, so unless it is probed, rely on `scan` and `status`, not the on-screen message, to learn of a finding there.
+
+The pi probe (`uv run python -m probe --host pi`, described in [CONTRIBUTING.md](https://github.com/briandconnelly/context-audit/blob/dev/CONTRIBUTING.md)) installs the release tree as a pi package and runs pi against the same local stand-in for the model.
+On pi 1.7.0 it showed: text, structured, split, error and resource-read results scanned and flagged in JSON mode with direct exposure; a text result flagged inside a `codemode` script whose result never reached the model, and after `tool_search` with deferred exposure; a 140,000-character result, which pi cuts before the model sees it, scanned whole in its raw view; a result over the byte budget partly scanned and logged as a gap; the warning reaching the owner in the terminal UI, RPC, print and JSON modes and absent from every request to the model; `show --pi` reading the finding back from the session file; and the not-scanning notice shown once when no Python is on `PATH`.
+Not probed on pi, so not claimed: other frontend and exposure combinations, nested results' readback (pi does not save them), and project-local packages.
 
 ## Optional second opinion
 
