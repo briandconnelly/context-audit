@@ -97,7 +97,7 @@ def test_model_report_keys_are_closed(tmp_path):
     assert set(rep["observation"]) == {
         "calls_requested", "results_delivered", "fully_scanned", "partly_scanned",
         "not_scanned", "unmatched_requests", "malformed_log_records",  # F9 (final fix wave)
-        "total_results",
+        "total_results", "gap_records",
     }  # fmt: skip
     assert rep["observation"]["total_results"] == "unknown"
     # R2 (final fix wave): partly scanned and unreadable sources are counted apart;

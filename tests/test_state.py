@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -61,15 +62,15 @@ def test_digest_is_keyed_and_stable(tmp_path):
 _WORKER = """
 import sys
 from pathlib import Path
-from context_audit.state import append_event, bump
+from context_audit.state import HOSTS, record_result
 root = Path(sys.argv[1]); n = int(sys.argv[2]); wid = sys.argv[3]
+host = HOSTS[int(wid) % len(HOSTS)]
 for i in range(n):
-    append_event(root, {"w": wid, "i": i, "pad": "x" * 200})
-    bump(root, calls_requested=1)
+    record_result(root, [{"w": wid, "i": i, "host": host}], host=host, results_delivered=1)
 """
 
 
-def test_parallel_appends_lose_nothing(tmp_path):
+def test_parallel_result_writes_lose_nothing(tmp_path):
     root = ensure_state(tmp_path / "s")
     env = {**os.environ, "PYTHONPATH": str(REPO)}
     procs = [
@@ -80,7 +81,10 @@ def test_parallel_appends_lose_nothing(tmp_path):
     events = read_events(root)
     assert len(events) == 1600
     assert len({(e["w"], e["i"]) for e in events}) == 1600
-    assert read_counters(root)["calls_requested"] == 1600
+    assert read_counters(root) == {"results_delivered": 1600}
+    for host, expected in zip(state.HOSTS, (600, 600, 400), strict=True):
+        assert sum(e["host"] == host for e in events) == expected
+        assert state.read_host_counters(root, host) == ({"results_delivered": expected}, False)
 
 
 def test_reader_skips_a_partial_line(tmp_path):
@@ -298,3 +302,89 @@ def test_event_schema_accepts_legacy_and_pi_records():
     assert well_formed({**legacy, "host": "pi", "view": None, "parent_tool_use_id": "toolu_1"})
     for key in ("host", "view", "parent_tool_use_id"):
         assert not well_formed({**legacy, key: 3})
+
+
+@pytest.mark.parametrize("counter_failure", [False, True])
+def test_record_result_appends_before_counters_with_one_lock(
+    tmp_path, monkeypatch, counter_failure
+):
+    root = ensure_state(tmp_path / "s")
+    records = [{"finding_id": "f-123456789abc"}, {"outcome": "partial"}]
+    original_flock = state.fcntl.flock
+    original_write = state._write_new
+    lock_calls = []
+
+    def flock(fd, op):
+        lock_calls.append(op)
+        original_flock(fd, op)
+
+    def write(root, stem, data, target):
+        if stem == "counters.json":
+            assert read_events(root) == records
+            assert read_counters(root) == {}
+            if counter_failure:
+                raise OSError("injected counter write failure")
+        original_write(root, stem, data, target)
+
+    monkeypatch.setattr(state.fcntl, "flock", flock)
+    monkeypatch.setattr(state, "_write_new", write)
+    counts = {"results_delivered": 1, "partly_scanned": 1}
+    assert state.record_result(root, records, host="codex", **counts) == {"f-123456789abc"}
+    assert read_events(root) == records
+    assert lock_calls == [state.fcntl.LOCK_EX]
+    if counter_failure:
+        assert not (root / "counters.json").exists()
+    else:
+        assert json.loads((root / "counters.json").read_text()) == {
+            **counts,
+            "by_host": {"codex": counts},
+        }
+
+
+@pytest.mark.parametrize("malformed", [None, [], {"claude": 1, "pi": {"fully_scanned": "bad"}}])
+def test_host_counters_tolerate_malformed_breakdowns(tmp_path, malformed):
+    root = ensure_state(tmp_path / "s")
+    (root / "counters.json").write_text(json.dumps({"fully_scanned": 2, "by_host": malformed}))
+    assert state.read_host_counters(root, "pi") == ({}, True)
+    state.bump(root, host="pi", fully_scanned=1)
+    assert read_counters(root) == {"fully_scanned": 3}
+    assert state.read_host_counters(root, "pi") == ({"fully_scanned": 1}, True)
+
+
+def test_record_result_isolates_a_partial_line(tmp_path):
+    root = ensure_state(tmp_path / "s")
+    (root / "events.jsonl").write_text('{"bad')
+    record = {"finding_id": "f-123456789abc"}
+    assert state.record_result(root, [record], host="pi", nested_results=1) == {
+        record["finding_id"]
+    }
+    assert read_events_counted(root) == ([record], 1)
+    assert state.read_host_counters(root, "pi") == ({"nested_results": 1}, False)
+
+
+def test_record_result_reports_only_findings_retained_after_trim(tmp_path, monkeypatch):
+    monkeypatch.setattr(state, "EVENTS_CAP_BYTES", 256)
+    root = ensure_state(tmp_path / "s")
+    first = {"finding_id": "f-123456789abc", "pad": "x" * 230}
+    last = {"finding_id": "f-123456789abd"}
+    assert state.record_result(root, [first, last], host="pi", nested_results=1) == {
+        last["finding_id"]
+    }
+    assert read_events(root) == [last]
+    assert (root / "trimmed").exists()
+    assert read_counters(root) == {}
+
+
+def test_a_failed_write_is_a_state_error_not_an_os_error(tmp_path, monkeypatch):
+    # The CLI reports a StateError; a bare OSError would reach the owner as a traceback.
+    root = state.ensure_state(tmp_path / "s")
+
+    def refuse(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(state, "_append", refuse)
+    with pytest.raises(state.StateError, match="cannot write events"):
+        state.append_event(root, {"event": "tool_result"})
+    monkeypatch.setattr(state, "_write_new", refuse)
+    with pytest.raises(state.StateError, match="cannot write counters"):
+        state.bump(root, calls_requested=1)
