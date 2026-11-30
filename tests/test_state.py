@@ -287,3 +287,14 @@ def test_deeply_nested_event_line_is_skipped(tmp_path):
     with open(root / "events.jsonl", "ab") as f:
         f.write(b"[" * 200_000 + b"]" * 200_000 + b"\n")
     assert read_events(root) == [{"event": "a"}]
+
+
+def test_event_schema_accepts_legacy_and_pi_records():
+    from context_audit.report import well_formed
+
+    legacy = {"event": "PostToolUse"}
+    assert well_formed(legacy)
+    assert well_formed({**legacy, "host": "pi", "view": "delivered", "parent_tool_use_id": None})
+    assert well_formed({**legacy, "host": "pi", "view": None, "parent_tool_use_id": "toolu_1"})
+    for key in ("host", "view", "parent_tool_use_id"):
+        assert not well_formed({**legacy, key: 3})

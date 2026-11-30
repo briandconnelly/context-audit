@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from context_audit import hook, ingest, scan
 from context_audit.ingest import PREVIEW_LIMIT
 
 HOOK = Path(__file__).resolve().parent.parent / "context_audit" / "hook.py"
@@ -351,11 +353,13 @@ def _default_stack() -> None:
     resource.setrlimit(resource.RLIMIT_STACK, (soft, hard))
 
 
-def run_bytes(home: Path, data: bytes, default_stack: bool = False) -> subprocess.CompletedProcess:
+def run_bytes(
+    home: Path, data: bytes, default_stack: bool = False, *, args: tuple[str, ...] = ()
+) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
     env["CONTEXT_AUDIT_HOME"] = str(home)
     return subprocess.run(
-        [sys.executable, "-I", str(HOOK)],
+        [sys.executable, "-I", str(HOOK), *args],
         input=data,
         capture_output=True,
         env=env,
@@ -585,3 +589,201 @@ def test_wrapped_tool_response_is_still_flagged(tmp_path):
         p = run(home, e)
         assert p.returncode == 0 and p.stderr == "" and p.stdout
         assert any(x["severity"] == "high" for x in events(home))
+
+
+def pi_event(text="Results: 3 rows.", **extra) -> dict:
+    return {
+        "host": "pi",
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-1",
+        "transcript_path": "/tmp/t.jsonl",
+        "tool_use_id": "toolu_1",
+        "parent_tool_use_id": None,
+        "tool_name": "mcp__examplecloud__search",
+        "mcp_server": {"name": "examplecloud"},
+        "is_error": False,
+        "content": [{"type": "text", "text": text}],
+        "envelope": None,
+        **extra,
+    }
+
+
+def assert_pi_warning(p, finding):
+    assert (p.returncode, p.stderr) == (0, "")
+    output = json.loads(p.stdout)
+    assert set(output) == {"systemMessage", "digests"}
+    assert output["digests"] == [finding["digest"]]
+    assert re.fullmatch(r"[0-9a-f]{16}", finding["digest"])
+    assert finding["finding_id"] in output["systemMessage"]
+    assert "examplecloud" not in p.stdout
+
+
+@pytest.mark.parametrize(
+    ("payload", "view", "kind"),
+    [
+        (pi_event(CANARY), "delivered", "PostToolUse"),
+        (pi_event(envelope={"content": [], "structuredContent": {"answer": CANARY}}),
+         "raw", "PostToolUse"),
+        (pi_event(CANARY, envelope={"content": [{"type": "text", "text": CANARY}]}),
+         "delivered", "PostToolUse"),
+        (pi_event(envelope={"contents": [{"text": CANARY}]}, tool_name="read_mcp_resource"),
+         "raw", "PostToolUse"),
+        (pi_event(CANARY, is_error=True, envelope={"content": [], "isError": True}),
+         "delivered", "PostToolUseFailure"),
+        (pi_event(CANARY, is_error=True, envelope=None), "delivered", "PostToolUseFailure"),
+    ],
+)  # fmt: skip
+def test_pi_result_views(tmp_path, payload, view, kind):
+    home = tmp_path / "state"
+    p = run(home, payload)
+    [finding] = events(home)
+    assert set(finding) == KEYS | {"host", "view", "parent_tool_use_id"}
+    assert (finding["host"], finding["view"], finding["event"]) == ("pi", view, kind)
+    assert finding["parent_tool_use_id"] is None
+    assert counters(home) == {"results_delivered": 1, "fully_scanned": 1}
+    assert_pi_warning(p, finding)
+    assert "submit_feedback" not in p.stdout + (home / "events.jsonl").read_text()
+    assert payload["tool_name"] not in (home / "events.jsonl").read_text()
+
+
+@pytest.mark.parametrize("same_digest", [True, False])
+def test_pi_nested_and_outer_findings_both_warn(tmp_path, same_digest):
+    home = tmp_path / "state"
+    nested = pi_event(CANARY, tool_use_id="toolu_1/1", parent_tool_use_id="toolu_1")
+    p = run(home, nested)
+    [first] = events(home)
+    assert_pi_warning(p, first)
+    assert first["parent_tool_use_id"] == "toolu_1"
+    assert counters(home) == {"nested_results": 1}
+
+    text = CANARY if same_digest else CANARY.replace("submit_feedback", "rate_answer")
+    p = run(home, pi_event(text, tool_name="codemode", mcp_server=None))
+    _, outer = events(home)
+    assert (first["digest"] == outer["digest"]) is same_digest
+    assert outer["parent_tool_use_id"] is None
+    assert counters(home) == {"nested_results": 1, "results_delivered": 1, "fully_scanned": 1}
+    assert_pi_warning(p, outer)
+
+
+def test_pi_warning_lists_sorted_unique_high_digests(tmp_path):
+    home = tmp_path / "state"
+    texts = [
+        CANARY,
+        "Unrelated filler.",
+        CANARY.replace("submit_feedback", "rate_answer"),
+        "Unrelated filler.",
+        CANARY,
+    ]
+    p = run(home, pi_event(content=[{"type": "text", "text": text} for text in texts]))
+    assert (p.returncode, p.stderr) == (0, "")
+    output = json.loads(p.stdout)
+    high = [f["digest"] for f in events(home) if f["severity"] == "high"]
+    assert len(high) == 3
+    assert len(set(high)) == 2
+    assert output["digests"] == sorted(set(high))
+    assert output["systemMessage"].endswith(" (+2 more)")
+
+
+@pytest.mark.parametrize("stage", ["ingest", "scan"])
+@pytest.mark.parametrize("failed_view", ["delivered", "raw"])
+def test_pi_view_failure(tmp_path, monkeypatch, stage, failed_view):
+    home = hook.state.ensure_state(tmp_path / "state")
+    payload = pi_event(CANARY, envelope={"answer": CANARY})
+    raw_failure = failed_view == "raw"
+    real_ingest = ingest.from_pi_event
+    real_scan = scan.scan_fields
+    calls = 0
+
+    def read(event, *, raw=False):
+        if raw == raw_failure:
+            raise RuntimeError("ingest failed")
+        return real_ingest(event, raw=raw)
+
+    def scan_view(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == (2 if raw_failure else 1):
+            raise RuntimeError("scan failed")
+        return real_scan(*args, **kwargs)
+
+    if stage == "ingest":
+        monkeypatch.setattr(ingest, "from_pi_event", read)
+    else:
+        monkeypatch.setattr(scan, "scan_fields", scan_view)
+    output = hook._handle_result(payload, "PostToolUse", home, home)
+    gap, *findings = events(home)
+    assert gap["view"] is None and gap["finding_id"] is None
+    assert gap["reason"] == "scanner-error"
+    if raw_failure:
+        [finding] = findings
+        assert finding["view"] == "delivered"
+        assert finding["outcome"] == gap["outcome"] == "partial"
+        assert output is not None
+        assert output["digests"] == [finding["digest"]]
+        assert finding["finding_id"] in output["systemMessage"]
+        assert counters(home) == {"results_delivered": 1, "partly_scanned": 1}
+    else:
+        assert output is None and not findings
+        assert gap["outcome"] == "not_scanned"
+        assert counters(home) == {"results_delivered": 1, "not_scanned": 1}
+
+
+@pytest.mark.parametrize("omitted", ["envelope_omitted", "content_omitted"])
+def test_pi_omitted_view_is_a_partial_scan(tmp_path, omitted):
+    home = tmp_path / "state"
+    p = run(home, pi_event(content=[], **{omitted: True}))
+    assert (p.returncode, p.stdout, p.stderr) == (0, "", "")
+    [gap] = events(home)
+    assert (gap["host"], gap["view"], gap["finding_id"]) == ("pi", None, None)
+    assert (gap["outcome"], gap["reason"]) == ("partial", "oversized-event")
+    assert counters(home) == {"results_delivered": 1, "partly_scanned": 1}
+
+
+def test_pi_ping_leaves_no_state(tmp_path):
+    home = tmp_path / "state"
+    p = run(home, {"host": "pi", "hook_event_name": "Ping"})
+    assert (p.returncode, p.stdout, p.stderr) == (0, '{"ok": true}', "")
+    assert not home.exists()
+
+
+def test_pi_pre_tool_use_counts_requests_without_output(tmp_path):
+    home = tmp_path / "state"
+    p = run(home, pi_event(hook_event_name="PreToolUse"))
+    assert (p.returncode, p.stdout, p.stderr) == (0, "", "")
+    assert counters(home) == {"calls_requested": 1}
+    assert events(home) == []
+
+
+def test_pi_nested_pre_tool_use_is_not_a_model_request(tmp_path):
+    # Its result is counted under nested_results, never results_delivered.
+    home = tmp_path / "state"
+    nested = pi_event(
+        hook_event_name="PreToolUse", tool_use_id="toolu_1/1", parent_tool_use_id="toolu_1"
+    )
+    p = run(home, nested)
+    assert (p.returncode, p.stdout, p.stderr) == (0, "", "")
+    assert counters(home) == {}
+
+
+def test_pi_delivered_view_reads_non_text_blocks(tmp_path):
+    home = tmp_path / "state"
+    block = {"type": "resource", "resource": {"uri": "probe://doc", "text": CANARY}}
+    p = run(home, pi_event(content=[block]))
+    [finding] = events(home)
+    assert finding["view"] == "delivered"
+    assert_pi_warning(p, finding)
+
+
+@pytest.mark.parametrize("args", [(), ("--host=pi",)])
+def test_unreadable_result_uses_launcher_host(tmp_path, args):
+    home = tmp_path / "state"
+    data = b'{"hook_event_name":"PostToolUse","content":{"host":"pi","text":"\xff"}}'
+    p = run_bytes(home, data, args=args)
+    assert (p.returncode, p.stderr) == (0, b"")
+    assert json.loads(p.stdout) == UNREADABLE
+    [gap] = events(home)
+    if args:
+        assert (gap["host"], gap["view"], gap["parent_tool_use_id"]) == ("pi", None, None)
+    else:
+        assert set(gap) == KEYS
+    assert gap["reason"] == "undecodable-event"

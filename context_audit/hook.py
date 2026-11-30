@@ -94,9 +94,16 @@ UNREADABLE_MESSAGE = (
 )
 
 
+def _count_result(root: Path, base: dict, outcome: str) -> None:
+    if base.get("parent_tool_use_id"):
+        _try(state.bump, root, nested_results=1)
+    else:
+        _try(state.bump, root, results_delivered=1, **{_COUNTER[outcome]: 1})
+
+
 def _record_gap(root: Path, base: dict, reason: str) -> None:
     """Count a result that was not scanned at all and put the gap on record."""
-    _try(state.bump, root, results_delivered=1, not_scanned=1)
+    _count_result(root, base, "not_scanned")
     record = {**base, **_EMPTY_FINDING, "outcome": "not_scanned", "reason": reason}
     _try(state.append_event, root, record)
 
@@ -122,6 +129,8 @@ def _handle_unreadable(raw: bytes, reason: str = "undecodable-event") -> dict | 
     if root:
         base = dict.fromkeys(("session", "tool_use_id", "transcript", "source_id"))
         base.update(ts=datetime.now(UTC).isoformat(), event=kind)
+        if "--host=pi" in sys.argv[1:]:
+            base.update(host="pi", view=None, parent_tool_use_id=None)
         _record_gap(root, base, reason)
     return {"systemMessage": UNREADABLE_MESSAGE}
 
@@ -129,7 +138,7 @@ def _handle_unreadable(raw: bytes, reason: str = "undecodable-event") -> dict | 
 def _handle_result(event: dict, kind: str, root: Path | None, key_root: Path) -> dict | None:
     from datetime import UTC, datetime
 
-    from context_audit.ingest import PREVIEW_LIMIT, from_hook_event, source_id_for
+    from context_audit.ingest import PREVIEW_LIMIT, from_hook_event, from_pi_event, source_id_for
     from context_audit.scan import scan_fields
 
     server = event.get("mcp_server")
@@ -142,29 +151,55 @@ def _handle_result(event: dict, kind: str, root: Path | None, key_root: Path) ->
         "transcript": _str(event.get("transcript_path")),
         "source_id": source_id_for(_str(event.get("tool_name")) or "", server_name),
     }
-    try:
-        ing = from_hook_event(event)
-        result = scan_fields(ing.fields, state_root=key_root, own_tool=ing.tool)
-    except Exception:
-        if root:
-            _record_gap(root, base, "scanner-error")
-        return None
-    outcome, reason = ing.outcome, ing.reason
-    if _RANK[result.outcome] > _RANK[outcome]:
-        outcome, reason = result.outcome, result.reason
-    reason = None if outcome == "complete" else reason
+    pi = event.get("host") == "pi"
+    if pi:
+        base.update(host="pi", view=None, parent_tool_use_id=_str(event.get("parent_tool_use_id")))
+    views = ["delivered" if pi else None]
+    if pi and isinstance(event.get("envelope"), dict):
+        views.append("raw")
+    outcome, reason = "complete", None
+    findings = []
+    delivered_digests = set()
+    oversized = False
+    for view in views:
+        try:
+            reading = from_pi_event(event, raw=view == "raw") if pi else from_hook_event(event)
+            result = scan_fields(reading.fields, state_root=key_root, own_tool=reading.tool)
+        except Exception:
+            if view != "raw":
+                if root:
+                    _record_gap(root, base, "scanner-error")
+                return None
+            if outcome == "complete":
+                outcome = "partial"
+            reason = "scanner-error"
+            continue
+        if view != "raw":
+            oversized = reading.oversized
+        for status in (reading, result):
+            if _RANK[status.outcome] > _RANK[outcome]:
+                outcome, reason = status.outcome, status.reason
+        for finding in result.findings:
+            if view == "delivered":
+                delivered_digests.add(finding.digest)
+            if view != "raw" or finding.digest not in delivered_digests:
+                findings.append((view, finding))
+    if pi and (event.get("content_omitted") is True or event.get("envelope_omitted") is True):
+        if outcome == "complete":
+            outcome = "partial"
+        if reason != "scanner-error":
+            reason = "oversized-event"
 
     recorded: set[str] = set()
     if root:
-        _try(state.bump, root, results_delivered=1, **{_COUNTER[outcome]: 1})
-        empty = dict.fromkeys(("features", "severity", "rule_version", "digest", "locator"))
+        _count_result(root, base, outcome)
         if outcome != "complete":
             _try(
                 state.append_event,
                 root,
-                {**base, "finding_id": None, **empty, "outcome": outcome, "reason": reason},
+                {**base, **_EMPTY_FINDING, "outcome": outcome, "reason": reason},
             )
-        for f in result.findings:
+        for view, f in findings:
             record = {
                 **base,
                 "finding_id": f.finding_id,
@@ -176,11 +211,13 @@ def _handle_result(event: dict, kind: str, root: Path | None, key_root: Path) ->
                 "outcome": outcome,
                 "reason": reason,
             }
+            if pi:
+                record["view"] = view
             if _try(state.append_event, root, record):
                 recorded.add(f.finding_id)
 
     high = sorted(
-        (f for f in result.findings if f.severity == "high"),
+        (f for _, f in findings if f.severity == "high"),
         key=lambda f: (
             _natural(f.ranges[0][0] if f.ranges else f.locator)
             + ((f.ranges[0][1] if f.ranges else 0,),)
@@ -195,9 +232,11 @@ def _handle_result(event: dict, kind: str, root: Path | None, key_root: Path) ->
     )
     if len(high) > 1:
         message += f" (+{len(high) - 1} more)"
+    if pi:
+        return {"systemMessage": message, "digests": sorted({f.digest for f in high})}
     late = (
         "turn_id" not in event
-        and ing.oversized
+        and oversized
         and any(f.ranges and f.ranges[0][1] >= PREVIEW_LIMIT for f in high)
     )
     note = MODEL_NOTE_OVERSIZED if late else MODEL_NOTE
@@ -236,6 +275,13 @@ def main() -> None:
     if not isinstance(event, dict):
         return
     kind = event.get("hook_event_name")
+    if event.get("host") == "pi":
+        if kind == "Ping":
+            sys.stdout.write('{"ok": true}')
+            sys.stdout.flush()
+            return
+        if kind == "PostToolUse" and event.get("is_error") is True:
+            kind = "PostToolUseFailure"
     if kind not in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
         return
     root: Path | None
@@ -244,7 +290,10 @@ def main() -> None:
     except (state.StateError, OSError):
         root = None
     if kind == "PreToolUse":
-        if root:
+        # A call a pi codemode script makes is not a request from the model: its result is
+        # counted under nested_results, so counting it here would read as an unmatched request.
+        nested = event.get("host") == "pi" and bool(_str(event.get("parent_tool_use_id")))
+        if root and not nested:
             _try(state.bump, root, calls_requested=1)
         return
     if root:

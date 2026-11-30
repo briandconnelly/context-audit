@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
+import tomllib
 from pathlib import Path
 
 from context_audit import __version__
@@ -62,6 +64,31 @@ def test_manifest_version_matches_the_package():
     assert json.loads(MANIFEST.read_text(encoding="utf-8"))["version"] == __version__
 
 
+def _release_builder():
+    spec = importlib.util.spec_from_file_location(
+        "build_release_tree", ROOT / "scripts" / "build-release-tree.py"
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_pi_manifest_matches_the_package_and_the_release_tree():
+    manifest = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+    with (ROOT / "pyproject.toml").open("rb") as f:
+        pyproject = tomllib.load(f)
+    assert manifest["version"] == pyproject["project"]["version"] == __version__
+    assert manifest["pi"]["extensions"] == ["./extensions/context-audit.ts"]
+    builder = _release_builder()
+    assert "package.json" in builder.FILES and "extensions" in builder.TREES
+    for entry in manifest["pi"]["extensions"] + manifest["pi"]["skills"]:
+        # The extension file ships with the pi extension and may not exist yet; what
+        # must hold here is that the release tree ships every path the manifest names.
+        rel = entry.removeprefix("./")
+        assert rel in builder.FILES or rel.split("/", 1)[0] in builder.TREES, rel
+
+
 def test_hook_command_points_at_an_existing_file():
     target = Path(HOOK_COMMAND.split('"')[1].replace("${CLAUDE_PLUGIN_ROOT}", str(ROOT)))
     assert target.is_file() and os.access(target, os.X_OK)
@@ -71,6 +98,7 @@ def test_skill_command_points_at_an_existing_file():
     _, body = skill_parts()
     assert [line.strip() for line in body].count(SCAN_COMMAND) == 1
     assert [line.strip() for line in body].count("context-audit scan --codex --json") == 1
+    assert [line.strip() for line in body].count("context-audit scan --pi --json") == 1
     target = Path(SCAN_COMMAND.split('"')[1].replace("${CLAUDE_PLUGIN_ROOT}", str(ROOT)))
     assert target.is_file() and os.access(target, os.X_OK)
 
@@ -92,7 +120,11 @@ def show_lines(text: str | None = None) -> list[str]:
 def test_skill_never_tells_the_agent_to_run_show():
     # Each host has an investigation command for the owner to run.
     _, body = skill_parts()
-    assert show_lines() == [SHOW_COMMAND, "context-audit show --codex FINDING_ID"]
+    assert show_lines() == [
+        SHOW_COMMAND,
+        "context-audit show --codex FINDING_ID",
+        "context-audit show --pi FINDING_ID",
+    ]
     i = next(n for n, line in enumerate(body) if SHOW.search(line))
     handing = [line for line in body[:i] if line.strip()][-2]
     assert "give the owner this command to run in a separate terminal" in handing
@@ -100,7 +132,7 @@ def test_skill_never_tells_the_agent_to_run_show():
 
 def test_show_check_catches_a_second_mention():
     extra = SKILL.read_text(encoding="utf-8") + "\nRun show yourself.\n"
-    assert len(show_lines(extra)) == 3
+    assert len(show_lines(extra)) == 4
 
 
 def test_skill_says_names_are_third_party_data():

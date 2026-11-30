@@ -605,3 +605,25 @@ def test_empty_list_at_the_depth_limit_is_complete():
     assert from_hook_event(post([[]]), Budget(max_depth=1)).outcome == "complete"
     r = from_hook_event(post([["x"]]), Budget(max_depth=1))
     assert (r.outcome, r.reason) == ("partial", "depth")
+
+
+def test_pi_delivered_ingest_reads_blocks_like_a_list_result_and_expands_json():
+    from context_audit.ingest import from_pi_event
+
+    result = from_pi_event(
+        {
+            "tool_name": TOOL,
+            "is_error": True,
+            "content": [
+                {"type": "resource", "resource": {"text": "embedded"}},
+                {"type": "text", "text": json.dumps({"message": "one"})},
+                {"type": "text", "text": "two"},
+            ],
+        }
+    )
+    assert result.outcome == "complete"
+    assert [(f.locator, f.text, f.surface) for f in result.fields] == [
+        ("content[0].resource.text", "embedded", "tool_error"),
+        ("content[1].text$.#0", "one", "tool_error"),
+        ("content[2].text", "two", "tool_error"),
+    ]

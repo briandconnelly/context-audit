@@ -57,6 +57,7 @@ context-audit: flagged a third-party directive in a tool result (call+conceal-ac
 ```
 
 The model receives a separate fixed note telling it to treat that text as data; neither message contains third-party text.
+In pi there is no model note: the extension shows the warning to you only, on screen in the interactive terminal and on standard error in print and JSON modes.
 Review findings are logged and never shown mid-session.
 
 To investigate, run the command from the message in a separate terminal:
@@ -77,6 +78,9 @@ f-521421b65ac6 high call+conceal-act
 ```
 
 If no finding with this ID is on record (for example, another state directory or a trimmed log), the transcript is gone, the source has left the inventory, or the file changed so the finding no longer appears, it prints `evidence unavailable:` and the reason, and exits 4.
+Two further cases are pi's own, and both print `evidence unavailable:`.
+pi does not save the results of calls made inside a `codemode` script, so a finding there can be shown only when the script passed the same text on to the model, in which case `show` prints it from the saved `codemode` result.
+pi also saves only the text delivered to the model, so a finding in raw data pi held but did not deliver cannot be reproduced.
 Count that as its own verdict when you triage.
 For a finding in a project file, run `show` from the directory where the audit ran or pass the same `--project` used at scan time. Use the same host options when looking up an on-disk finding.
 `show` prints evidence only when its output is a terminal; piped or redirected, it prints `evidence unavailable:` and exits 4.
@@ -90,7 +94,7 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
 - **On disk**, the audit reads `SKILL.md` files under `~/.agents/skills`, `$CODEX_HOME/skills`, the selected project's `.agents/skills`, and versions under `$CODEX_HOME/plugins/cache`. Cached versions can include disabled plugins. The project defaults to the current directory. Pass `--project` to audit a different directory.
 - The audit inventories MCP servers from user and project `config.toml` and cached plugins' `.mcp.json`. It counts cached plugin manifests. It does not resolve Codex's effective configuration, search parent projects, or scan custom skill paths, agent definitions, or supporting skill files.
 - **During a session**, the trusted hooks count MCP calls in `PreToolUse` and scan text and structured content from `PostToolUse`. MCP error results delivered as `PostToolUse` are scanned along with successful results.
-- Runtime observation counts and findings use the same state directory on both hosts. Codex capability entries remain `unverified`. Evidence lookup needs a saved rollout with enough of the original result to reproduce the finding.
+- Runtime observation counts and findings use the same state directory on every host. Codex capability entries remain `unverified`. Evidence lookup needs a saved rollout with enough of the original result to reproduce the finding.
 
 ### Claude Code
 
@@ -107,6 +111,28 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
   `PreToolUse` only records that a call was requested.
   Non-MCP tool results such as web fetches and file reads are not covered.
 
+### pi
+
+Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventory. These commands use `PI_CODING_AGENT_DIR` or default to `~/.pi/agent`. Use `--pi-dir PATH` to select a different pi agent directory. `--pi` and `--codex` together are a usage error.
+
+- **On disk**, the audit reads skills in the agent directory's `skills/`, in `~/.agents/skills`, and in the project's `.pi/skills` and `.agents/skills`, and prompt templates in the agent directory's `prompts/` and the project's `.pi/prompts`.
+  A project's `.agents/skills` is also read in each directory above the project up to the repository root; outside a repository only the project's own is read.
+  It also reads the skills and prompt templates that `settings.json` names, directly or through a package it lists, whether the package is a local path or one pi installed from npm or git.
+  A path in a project's `.pi/settings.json` must stay inside the project, or it is skipped as `outside-root`.
+  A directory more than eight levels below a skills, prompts, or extensions directory is skipped as `too-many`.
+  MCP servers in `mcp.json` are counted but not started, so their tool descriptions are not scanned.
+  Extensions are code, not text handed to the model: each is listed and counted as skipped with the reason `code-not-scanned`.
+  Project sources are read whether or not pi's project trust would load them, and instruction files such as `AGENTS.md` are not read, as for the other hosts.
+- **During a session**, the extension watches the results of MCP tools (names starting `mcp__`), of pi's `codemode` tool, of `tool_search`, and of the MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource`).
+  A result is read as two views, the text delivered to the model and the raw MCP data pi holds, which can be larger, and each view is scanned on its own.
+  With pi's default "codemode" exposure, MCP calls made inside a script fire their own events and are scanned too, whether or not the script passes their results on to the model.
+  They are counted under `nested_results`, an observation count reported for pi only, and not under calls requested or results delivered; pi does not save their results.
+  When a script passes flagged text on, the `codemode` result is flagged too, and the warning already shown for the call inside the script is not shown a second time.
+  A warning is for the owner only: it appears on screen in the interactive terminal and on standard error in print and JSON modes, and nothing is sent to the model.
+  A scan that has not finished within five seconds of the result arriving is abandoned so the result is not held up, as is one that arrives while 64 others are waiting; the first time this happens in a session the extension says that some tool results were not scanned.
+  If no Python 3.13 or newer is on `PATH`, or the hook cannot be run at all, the extension says so once and scans nothing in that session.
+- pi capability entries are all `unverified`: pi support has no probe receipts yet.
+
 `scan` and `status` report coverage as three separate statements, never merged:
 
 - **Self-test**, per entry point; a failure voids the negative claims for that entry point, and its positive findings stand.
@@ -114,6 +140,7 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
   A behaviour counts as shown only from a receipt that matches the installed Claude Code version, this plugin's version, and the digest of this build's runtime files (`context_audit/*.py`, `hooks/hooks.json`, `bin/*`); a receipt from any other build reads `unverified`.
   Receipts are written by the development probe (`CONTEXT_AUDIT_HOME=<state dir> uv run python -m probe --receipts`); a fresh install has none, so every behaviour reads `unverified`.
 - **Observation**, as counts: calls requested, results delivered to the hook, and results fully, partly, and not scanned.
+  For pi, results of calls made inside a `codemode` script are counted separately as `nested_results`.
   The total number of tool results is unknown, and zero events means nothing was observed, not that anything is clean.
 
 What the probe showed, for Claude Code 2.1.330 and plugin 0.0.0, is in [the probe observations](https://github.com/briandconnelly/context-audit/blob/dev/docs/research/2026-11-22-probe-observations.md) under "Packaged hooks".

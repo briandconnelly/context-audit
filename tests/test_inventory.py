@@ -580,3 +580,310 @@ def test_codex_inventory_uses_project_and_home_skills_and_mcp_config(tmp_path, m
     }
     (server,) = [s for s in sources if s.kind == "mcp_server"]
     assert server.name == "example" and server.endpoint == "https://example.com"
+
+
+# --- pi ------------------------------------------------------------------------------------
+
+
+def pi_env(tmp_path: Path, monkeypatch) -> tuple[Path, Path, Path]:
+    """(home, agent dir, project) under tmp_path, with HOME pointed at the fixture home."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    agent = home / ".pi" / "agent"
+    agent.mkdir(parents=True)
+    project = tmp_path / "work" / "repo"
+    project.mkdir(parents=True)
+    return home, agent, project
+
+
+def pi_sources(home: Path, agent: Path, project: Path | None) -> list[Source]:
+    return enumerate_sources(Roots(home / ".claude", home / ".claude.json", project, None, agent))
+
+
+def names(sources: list[Source], kind: str) -> set[str]:
+    return {s.name for s in sources if s.kind == kind and not s.skipped}
+
+
+def skipped(sources: list[Source], kind: str | None = None) -> dict[str, str]:
+    return {s.name: s.skipped for s in sources if s.skipped and kind in (None, s.kind)}
+
+
+def test_pi_conventional_locations(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    write(agent / "skills" / "user" / "SKILL.md", skill("d", "user skill"))
+    write(agent / "skills" / "nest" / "deeper" / "inner" / "SKILL.md", skill("d", "nested"))
+    write(agent / "skills" / "stand.md", skill("d", "standalone at the top"))
+    write(agent / "skills" / "nest" / "notes.md", "not a skill below the top")
+    write(agent / "skills" / "user" / "sub" / "SKILL.md", skill("d", "inside a skill"))
+    write(agent / "skills" / ".hidden" / "SKILL.md", skill("d", "hidden"))
+    write(agent / "skills" / "node_modules" / "x" / "SKILL.md", skill("d", "deps"))
+    write(home / ".agents" / "skills" / "agents-user" / "SKILL.md", skill("d", "a"))
+    write(home / ".agents" / "skills" / "top.md", "not a skill at the top")
+    write(home / ".agents" / "skills" / "group" / "loose.md", "a skill below the top")
+    write(project / ".pi" / "skills" / "proj" / "SKILL.md", skill("d", "p"))
+    write(project / ".agents" / "skills" / "proj-agents" / "SKILL.md", skill("d", "p"))
+    write(agent / "prompts" / "review.md", skill("d", "review"))
+    write(agent / "prompts" / "deep" / "nested.md", "not loaded: direct children only")
+    write(agent / "prompts" / "notes.txt", "not markdown")
+    write(project / ".pi" / "prompts" / "fix.md", "fix")
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {
+        "user", "inner", "stand", "agents-user", "loose", "proj", "proj-agents",
+    }  # fmt: skip
+    assert names(sources, "command") == {"review", "fix"}
+    by_name = {s.name: s for s in sources}
+    assert "standalone at the top\n" in {f.text for f in read_fields(by_name["stand"])}
+    assert {f.text for f in read_fields(by_name["fix"])} == {"fix"}
+
+
+def test_pi_ancestor_agents_skills_stop_at_the_repository_root(tmp_path, monkeypatch):
+    home, agent, _ = pi_env(tmp_path, monkeypatch)
+    repo = tmp_path / "work" / "repo"
+    (repo / ".git").mkdir()
+    project = repo / "pkg" / "sub"
+    project.mkdir(parents=True)
+    for d, n in ((project, "here"), (repo / "pkg", "middle"), (repo, "root"),
+                 (tmp_path / "work", "outside")):  # fmt: skip
+        write(d / ".agents" / "skills" / n / "SKILL.md", skill("d", n))
+    assert names(pi_sources(home, agent, project), "skill") == {"here", "middle", "root"}
+
+
+def test_pi_ancestors_without_a_repository_root_are_not_walked(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    write(project / ".agents" / "skills" / "here" / "SKILL.md", skill("d", "x"))
+    write(project.parent / ".agents" / "skills" / "above" / "SKILL.md", skill("d", "x"))
+    assert names(pi_sources(home, agent, project), "skill") == {"here"}
+
+
+def test_pi_project_in_home_does_not_list_user_agents_skills_twice(tmp_path, monkeypatch):
+    home, agent, _ = pi_env(tmp_path, monkeypatch)
+    (home / ".git").mkdir()
+    write(home / ".agents" / "skills" / "once" / "SKILL.md", skill("d", "x"))
+    sources = pi_sources(home, agent, home)
+    assert [s.name for s in sources if s.kind == "skill"] == ["once"]
+
+
+def test_pi_mcp_json_servers_are_counted_without_secrets(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    write(agent / "mcp.json", json.dumps(mcp_config()))
+    write(
+        project / ".pi" / "mcp.json", json.dumps({"mcpServers": {"p": {"url": "https://h.io/x"}}})
+    )
+    sources = pi_sources(home, agent, project)
+    servers = [s for s in sources if s.kind == "mcp_server"]
+    assert {s.name for s in servers} == {"local", "remote", "p"}
+    assert {s.endpoint for s in servers} == {"npx", "https://api.example.com", "https://h.io"}
+    assert SECRET not in repr(sources)
+    write(agent / "mcp.json", "{not json")
+    assert skipped(pi_sources(home, agent, project), "mcp_server") == {"": "malformed"}
+
+
+def test_pi_extensions_are_listed_and_counted_not_scanned(tmp_path, monkeypatch):
+    from context_audit.report import source_counts
+
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    write(agent / "extensions" / "single.ts", "export default function () {}")
+    write(agent / "extensions" / "dir-ext" / "index.ts", "export default function () {}")
+    write(agent / "extensions" / "dir-ext" / "helper.ts", "not an entry point")
+    write(agent / "extensions" / "notes.md", "not code")
+    write(project / ".pi" / "extensions" / "proj.js", "module.exports = () => {}")
+    sources = pi_sources(home, agent, project)
+    exts = skipped(sources, "extension")
+    assert exts == {"single.ts": "code-not-scanned", "dir-ext": "code-not-scanned",
+                    "proj.js": "code-not-scanned"}  # fmt: skip
+    assert all(read_fields(s) == [] for s in sources if s.kind == "extension")
+    counts = source_counts(sources)
+    assert counts["skipped_by_reason"]["code-not-scanned"] == 3
+    assert counts["skipped"] == 3 and counts["scanned"] == 0
+
+
+def test_pi_extension_dir_with_package_manifest(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    ext = agent / "extensions" / "packaged"
+    write(ext / "package.json", json.dumps({"pi": {"extensions": ["./src/main.ts", "../../x.ts"]}}))
+    write(ext / "src" / "main.ts", "code")
+    write(ext / "index.ts", "not used: the manifest wins")
+    exts = {(s.name, s.skipped) for s in pi_sources(home, agent, project) if s.kind == "extension"}
+    assert exts == {("main.ts", "code-not-scanned"), ("packaged", "outside-root")}
+
+
+def test_pi_settings_paths(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    outside = tmp_path / "elsewhere"
+    write(outside / "abs-skill" / "SKILL.md", skill("d", "x"))
+    write(home / "tilde" / "t" / "SKILL.md", skill("d", "x"))
+    write(agent / "extra" / "rel" / "SKILL.md", skill("d", "x"))
+    write(agent / "my-prompts" / "a" / "deep.md", "nested prompts load from settings")
+    write(agent / "one.ts", "code")
+    settings = {
+        "skills": ["extra", str(outside / "abs-skill"), "~/tilde", "missing", "!extra/rel", "*.md"],
+        "prompts": ["my-prompts"],
+        "extensions": ["one.ts", "builtin:mcp", "-builtin:codemode"],
+        "theme": "dark",
+    }
+    write(agent / "settings.json", json.dumps(settings))
+    write(project / ".pi" / "local" / "ps" / "SKILL.md", skill("d", "x"))
+    write(outside / "proj-escape" / "SKILL.md", skill("d", "x"))
+    (project / ".pi" / "link").symlink_to(outside / "proj-escape")
+    proj_settings = {"skills": ["local", str(outside / "proj-escape"), "../../../elsewhere",
+                                "~/tilde", "link", 7]}  # fmt: skip
+    write(project / ".pi" / "settings.json", json.dumps(proj_settings))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {"rel", "abs-skill", "t", "ps"}
+    assert names(sources, "command") == {"deep"}
+    assert skipped(sources, "extension") == {"one.ts": "code-not-scanned"}
+    reasons = sorted(s.skipped for s in sources if s.kind == "skill" and s.skipped)
+    assert reasons == ["malformed", "outside-root", "outside-root", "outside-root",
+                       "symlink-escape"]  # fmt: skip
+
+
+def test_pi_malformed_settings_and_package_json_do_not_raise(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    write(agent / "settings.json", "{broken")
+    bad = {"skills": "not-a-list", "packages": [{"no": "source"}, 3]}
+    write(project / ".pi" / "settings.json", json.dumps(bad))
+    sources = pi_sources(home, agent, project)
+    assert sorted(s.skipped for s in sources) == ["malformed"] * 4
+    write(agent / "settings.json", json.dumps({"packages": ["./pkg"]}))
+    write(agent / "pkg" / "package.json", "{also broken")
+    write(agent / "pkg" / "skills" / "s" / "SKILL.md", skill("d", "x"))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {"s"}
+    assert ("pkg", "malformed") in {(s.name, s.skipped) for s in sources if s.kind == "plugin_file"}
+    write(agent / "settings.json", json.dumps({"packages": ["./pkg"], "skills": [[1], None]}))
+    write(agent / "pkg" / "package.json", "[" * 100_000)
+    assert names(pi_sources(home, agent, project), "skill") == {"s"}
+
+
+def test_pi_packages_local_npm_and_repository(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    # local, conventional directories
+    local = agent / "pkgs" / "conv"
+    write(local / "skills" / "local-skill" / "SKILL.md", skill("d", "x"))
+    write(local / "prompts" / "sub" / "local-prompt.md", "nested prompts load in packages")
+    write(local / "extensions" / "e.ts", "code")
+    write(local / "themes" / "t.json", "{}")
+    # npm, with a manifest
+    npm = agent / "npm" / "node_modules" / "@scope" / "tools"
+    manifest = {"name": "@scope/tools", "pi": {"skills": ["./res/skills"],
+                "prompts": ["./res/prompts/*.md", "!./res/prompts/old.md"],
+                "extensions": ["./src/x.ts"], "image": "a.png"}}  # fmt: skip
+    write(npm / "package.json", json.dumps(manifest))
+    write(npm / "res" / "skills" / "npm-skill" / "SKILL.md", skill("d", "x"))
+    write(npm / "res" / "prompts" / "old.md", "excluded by pi, still listed")
+    write(npm / "skills" / "ignored" / "SKILL.md", skill("d", "manifest replaces conventions"))
+    write(npm / "src" / "x.ts", "code")
+    # repository package with a metadata-only manifest: conventional directories apply
+    repo = agent / "git" / "github.com" / "owner" / "repo"
+    write(repo / "package.json", json.dumps({"pi": {"changelogPath": "C.md"}}))
+    write(repo / "skills" / "repo-skill" / "SKILL.md", skill("d", "x"))
+    # installed but not configured: not listed
+    write(agent / "npm" / "node_modules" / "unused" / "skills" / "u" / "SKILL.md", skill("d", "x"))
+    packages = [
+        "./pkgs/conv",
+        {"source": "npm:@scope/tools@1.2.3", "skills": []},
+        "git:github.com/owner/repo@v1",
+        "npm:not-installed",
+        "npm:../../escape",
+        "git:github.com/../../x",
+    ]
+    write(agent / "settings.json", json.dumps({"packages": packages}))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {"local-skill", "npm-skill", "repo-skill"}
+    assert names(sources, "command") == {"local-prompt", "old"}
+    assert skipped(sources, "extension") == {"e.ts": "code-not-scanned", "x.ts": "code-not-scanned"}
+    assert sorted(s.skipped for s in sources if s.kind == "plugin_file" and s.skipped) == [
+        "outside-root", "outside-root",
+    ]  # fmt: skip
+    assert {s.name for s in sources if s.kind == "plugin_file" and not s.skipped} == {
+        "tools", "repo",
+    }  # fmt: skip
+
+
+def test_pi_repository_source_forms_resolve_to_the_install_dir(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    write(agent / "git" / "github.com" / "o" / "r" / "skills" / "gs" / "SKILL.md", skill("d", "x"))
+    for source in ("git:github.com/o/r", "https://github.com/o/r.git", "git:git@github.com:o/r",
+                   "ssh://git@github.com/o/r@main", "git://github.com/o/r.git",
+                   "git:https://github.com/o/r"):  # fmt: skip
+        write(agent / "settings.json", json.dumps({"packages": [source]}))
+        assert names(pi_sources(home, agent, project), "skill") == {"gs"}, source
+
+
+def test_pi_project_packages_and_local_bare_extension(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    dot = project / ".pi"
+    write(dot / "npm" / "node_modules" / "p" / "prompts" / "pp.md", "x")
+    write(dot / "git" / "example.com" / "a" / "b" / "skills" / "pg" / "SKILL.md", skill("d", "x"))
+    write(dot / "bare" / "index.ts", "code")
+    write(agent / "npm" / "node_modules" / "p" / "prompts" / "user-only.md", "x")
+    packages = ["npm:p", "git:example.com/a/b", "./bare", "/etc", "~"]
+    write(dot / "settings.json", json.dumps({"packages": packages}))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "command") == {"pp"}
+    assert names(sources, "skill") == {"pg"}
+    assert skipped(sources, "extension") == {"bare": "code-not-scanned"}
+    assert sorted(s.skipped for s in sources if s.kind == "plugin_file") == ["outside-root"] * 2
+
+
+def test_pi_package_symlink_escape_is_skipped(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    write(outside / "s" / "SKILL.md", skill("d", "x"))
+    pkg = project / ".pi" / "npm" / "node_modules" / "p"
+    pkg.mkdir(parents=True)
+    (pkg / "skills").symlink_to(outside)
+    write(project / ".pi" / "settings.json", json.dumps({"packages": ["npm:p"]}))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == set()
+    assert skipped(sources) == {"skills": "symlink-escape"}
+
+
+def test_pi_skill_symlinks_inside_and_outside_the_root(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    write(agent / "store" / "kept" / "SKILL.md", skill("d", "x"))
+    (agent / "skills").mkdir()
+    (agent / "skills" / "kept").symlink_to(agent / "store" / "kept")
+    write(tmp_path / "out" / "gone" / "SKILL.md", skill("d", "x"))
+    (agent / "skills" / "gone").symlink_to(tmp_path / "out" / "gone")
+    (agent / "skills" / "loop").symlink_to(agent / "skills")
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {"kept"}
+    assert skipped(sources, "skill")["gone"] == "symlink-escape"
+
+
+def _nested_below_a_symlinked_marker(tmp_path, monkeypatch, target: str) -> None:
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    write(agent / "skills" / "group" / "inner" / "SKILL.md", skill("d", "x"))
+    write(agent / "store" / "SKILL.md", skill("d", "x"))
+    marker = agent / "skills" / "group" / "SKILL.md"
+    marker.symlink_to(agent / "store" / target)
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {"inner"}
+    (recorded,) = [s for s in sources if s.path == marker]
+    assert recorded.kind == "skill" and recorded.skipped
+
+
+def test_pi_a_dangling_skill_md_symlink_does_not_hide_nested_skills(tmp_path, monkeypatch):
+    _nested_below_a_symlinked_marker(tmp_path, monkeypatch, "absent.md")
+
+
+def test_pi_a_skill_md_symlink_to_a_file_does_not_hide_nested_skills(tmp_path, monkeypatch):
+    _nested_below_a_symlinked_marker(tmp_path, monkeypatch, "SKILL.md")
+
+
+def test_pi_deep_skill_tree_is_bounded(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    deep = agent / "skills"
+    for i in range(inventory.PI_MAX_DEPTH + 2):
+        deep = deep / f"d{i}"
+    write(deep / "SKILL.md", skill("d", "x"))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == set()
+    assert list(skipped(sources).values()) == ["too-many"]
+
+
+def test_pi_inventory_without_agent_dir_or_project(tmp_path, monkeypatch):
+    home, _, _ = pi_env(tmp_path, monkeypatch)
+    assert pi_sources(home, tmp_path / "missing", None) == []

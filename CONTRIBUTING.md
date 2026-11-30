@@ -43,7 +43,7 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
 The same checks, plus file hygiene, shellcheck, actionlint and zizmor, run as [prek](https://github.com/j178/prek) hooks; CI runs them on every pull request.
 Install [prek](https://github.com/j178/prek) (`uv tool install prek`) and `shellcheck`, then run `prek install` to check staged files at each commit, or `prek run --all-files` to check everything.
 The ruff hooks apply fixes. In CI, pytest prints no tracebacks, so held-out text never reaches the log; rerun a failing test locally to see why.
-CI runs on Linux and deselects `perf` tests (wall-clock budgets); tests that launch the probe sandbox skip without macOS `sandbox-exec`. Run the full suite on a Mac before release.
+CI runs on Linux and deselects `perf` tests (wall-clock budgets); tests that launch the probe sandbox skip without macOS `sandbox-exec`. `tests/test_pi_extension.py` needs Node 23.6 or newer on `PATH` and is skipped without it. Run the full suite on a Mac before release.
 
 For any change to `context_audit/`, `hooks/`, `bin/`, or `evaluation/`, also run the release gates (see [evaluation/README.md](evaluation/README.md)):
 
@@ -80,6 +80,7 @@ A missing, stale, or failing record stops the publish; the change still lands on
 | --- | --- |
 | `context_audit/` | The package: inventory, text normalization, feature detectors, rules, the hook, the CLI, and the optional decider client. |
 | `hooks/`, `bin/` | The plugin's hook definitions and `sh` launchers. |
+| `extensions/` | The pi extension, a TypeScript module pi loads in-process; it feeds the same hook launcher. |
 | `skills/auditing-third-party-context/` | The audit skill. It is executed by a model, so treat its wording as code. |
 | `evaluation/` | The labelled corpus, the release gates, and experiments. See [evaluation/README.md](evaluation/README.md). |
 | `.codex-plugin/`, `.agents/plugins/` | Codex plugin manifest and repository marketplace. |
