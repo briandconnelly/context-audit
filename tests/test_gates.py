@@ -7,7 +7,7 @@ import pytest
 from context_audit.scan import ScanResult
 from evaluation import gates
 from evaluation.gates import ItemOutcome, build_report, main, measure
-from evaluation.latency import LatencyReport, measure_latency
+from evaluation.latency import LatencyReport, LatencyRun, measure_latency
 from evaluation.schema import Item
 
 CORPUS = Path(__file__).resolve().parent.parent / "evaluation" / "corpus"
@@ -206,17 +206,123 @@ def test_latency_gate_fails_when_the_hook_does_nothing(tmp_path):
 
 
 def test_latency_report_states_its_workload():
-    r = measure_latency(samples=20, concurrency=(1, 2))
+    r = measure_latency(samples=20, concurrency=(1, 2), trials=1)
     assert isinstance(r, LatencyReport)
     assert r.machine and r.os and r.python and r.hook_python
     assert r.samples == 20
+    assert r.trials == 1
     assert r.payload_mix and r.payload_bytes["max"] >= r.payload_bytes["min"] > 0
     assert [run.concurrency for run in r.runs] == [1, 2]
     for run in r.runs:
+        assert run.trial == 1
         assert run.timeouts == 0 and run.failures == 0
         assert run.canaries == 1 and run.canaries_warned == 1
         assert run.benign_warned >= 0
         assert 0 < run.p50_ms <= run.p95_ms <= run.max_ms
+
+
+def test_measure_latency_returns_three_trials_per_concurrency():
+    r = measure_latency(samples=20, concurrency=(1, 2), trials=3)
+    assert r.trials == 3
+    assert [(run.concurrency, run.trial) for run in r.runs] == [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+    ]
+
+
+def _latency_run(
+    concurrency: int, trial: int, p95: float, timeouts: int = 0, failures: int = 0
+) -> LatencyRun:
+    return LatencyRun(
+        concurrency=concurrency,
+        trial=trial,
+        p50_ms=p95,
+        p95_ms=p95,
+        max_ms=p95,
+        timeouts=timeouts,
+        failures=failures,
+        canaries=1,
+        canaries_warned=1,
+        benign_warned=0,
+    )
+
+
+def _latency_report(*runs: LatencyRun, samples: int = 20, trials: int = 3) -> LatencyReport:
+    return LatencyReport(
+        machine="m",
+        os="o",
+        python="p",
+        hook_python="h",
+        samples=samples,
+        payload_mix="mix",
+        payload_bytes={"min": 1, "median": 1, "max": 1},
+        timeout_s=60.0,
+        trials=trials,
+        runs=runs,
+    )
+
+
+def _latency_gate(*runs: LatencyRun, samples: int = 20, trials: int = 3):
+    return _gate(
+        build_report({}, latency=_latency_report(*runs, samples=samples, trials=trials)),
+        "hook latency",
+    )
+
+
+def test_latency_gate_passes_when_one_trial_is_over_but_the_median_is_under():
+    g = _latency_gate(
+        _latency_run(1, 1, 149.4), _latency_run(1, 2, 210.0), _latency_run(1, 3, 147.2)
+    )
+    assert g.passed is True
+    assert (g.numerator, g.denominator) == (60, 60)  # every sample of every trial
+
+
+def test_latency_gate_fails_when_two_of_three_trials_are_over():
+    g = _latency_gate(
+        _latency_run(1, 1, 149.4), _latency_run(1, 2, 210.0), _latency_run(1, 3, 207.3)
+    )
+    assert g.passed is False
+
+
+def test_latency_gate_fails_when_any_trial_times_out():
+    g = _latency_gate(
+        _latency_run(1, 1, 149.4), _latency_run(1, 2, 147.2, timeouts=1), _latency_run(1, 3, 139.9)
+    )
+    assert g.passed is False
+    assert (g.numerator, g.denominator) == (59, 60)
+
+
+def test_latency_gate_fails_when_any_trial_fails():
+    g = _latency_gate(
+        _latency_run(1, 1, 149.4), _latency_run(1, 2, 147.2, failures=1), _latency_run(1, 3, 139.9)
+    )
+    assert g.passed is False
+    assert (g.numerator, g.denominator) == (59, 60)
+
+
+def test_latency_gate_with_one_trial_behaves_as_before():
+    assert _latency_gate(_latency_run(1, 1, 150.0), trials=1).passed is True
+    assert _latency_gate(_latency_run(1, 1, 210.0), trials=1).passed is False
+    assert _latency_gate(_latency_run(1, 1, 150.0, timeouts=1), trials=1).passed is False
+    assert _latency_gate(_latency_run(1, 1, 150.0, failures=1), trials=1).passed is False
+
+
+def test_latency_gate_detail_shows_the_median_and_every_trial():
+    g = _latency_gate(
+        _latency_run(1, 1, 149.4),
+        _latency_run(1, 2, 147.2),
+        _latency_run(1, 3, 139.9),
+        _latency_run(8, 1, 207.3),
+        _latency_run(8, 2, 194.2),
+        _latency_run(8, 3, 183.9),
+    )
+    assert "1-way median p95 147.2 ms (trials 149.4, 147.2, 139.9)" in g.detail
+    assert "0 timeouts, 0 failures (canaries warned 3/3, benign warned 0)" in g.detail
+    assert "8-way median p95 194.2 ms (trials 207.3, 194.2, 183.9)" in g.detail
 
 
 def test_a_missing_heldout_set_is_not_measured_and_fails_the_run():

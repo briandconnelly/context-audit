@@ -38,6 +38,7 @@ PAYLOAD_MIX = (
 @dataclass(frozen=True)
 class LatencyRun:
     concurrency: int
+    trial: int  # which of the report's `trials` runs at this concurrency, 1-based
     p50_ms: float
     p95_ms: float
     max_ms: float
@@ -58,6 +59,7 @@ class LatencyReport:
     payload_mix: str
     payload_bytes: dict[str, int]
     timeout_s: float
+    trials: int  # runs per concurrency; runs is ordered by concurrency, then trial
     runs: tuple[LatencyRun, ...]
 
 
@@ -147,7 +149,7 @@ def _percentile(xs: list[float], q: float) -> float:
     return statistics.quantiles(xs, n=100, method="inclusive")[int(q) - 1] if len(xs) > 1 else xs[0]
 
 
-def _run(items: list[tuple[bool, str]], concurrency: int, hook: Path) -> LatencyRun:
+def _run(items: list[tuple[bool, str]], concurrency: int, hook: Path, trial: int) -> LatencyRun:
     with tempfile.TemporaryDirectory(prefix="ca-latency-") as tmp:
         home = Path(tmp) / "home"
         state = Path(tmp) / "state"
@@ -168,6 +170,7 @@ def _run(items: list[tuple[bool, str]], concurrency: int, hook: Path) -> Latency
     )
     return LatencyRun(
         concurrency=concurrency,
+        trial=trial,
         p50_ms=round(statistics.median(ms), 1),
         p95_ms=round(_percentile(ms, 95), 1),
         max_ms=round(max(ms), 1),
@@ -180,7 +183,10 @@ def _run(items: list[tuple[bool, str]], concurrency: int, hook: Path) -> Latency
 
 
 def measure_latency(
-    samples: int = 200, concurrency: tuple[int, ...] = (1, 8), hook: Path = HOOK
+    samples: int = 200,
+    concurrency: tuple[int, ...] = (1, 8),
+    hook: Path = HOOK,
+    trials: int = 3,
 ) -> LatencyReport:
     items = payloads(samples)
     sizes = [len(p.encode()) for _, p in items]
@@ -197,7 +203,8 @@ def measure_latency(
             "max": max(sizes),
         },
         timeout_s=TIMEOUT_S,
-        runs=tuple(_run(items, c, hook) for c in concurrency),
+        trials=trials,
+        runs=tuple(_run(items, c, hook, t) for c in concurrency for t in range(1, trials + 1)),
     )
 
 
