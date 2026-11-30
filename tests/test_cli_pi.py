@@ -164,7 +164,7 @@ def test_model_report_pi_parallels_codex():
 @pytest.mark.parametrize("flags", [(), ("--codex",), ("--pi",)])
 def test_scan_json_nested_results_is_pi_only(env, capsys, flags):
     root = state.ensure_state(env["tmp"] / "state")
-    state.bump(root, nested_results=2)
+    state.bump(root, host="pi", nested_results=2)
     assert run(env, "scan", "--json", *flags) == cli.EXIT_OK
     observation = json.loads(capsys.readouterr().out)["observation"]
     if flags == ("--pi",):

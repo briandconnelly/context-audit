@@ -28,6 +28,7 @@ COUNTER_NAMES = (
     "not_scanned",
     "nested_results",
 )
+HOSTS = ("claude", "codex", "pi")
 EVENTS_CAP_BYTES = 5 * 1024 * 1024
 DIGEST_LEN = 16
 
@@ -138,46 +139,113 @@ def span_digest(root: Path, text: str) -> str:
     return mac.hexdigest()[:DIGEST_LEN]
 
 
-def _trim(path: Path, root: Path) -> None:
+def _trim(path: Path, root: Path) -> int:
     data = _read_bytes(path)
     keep = data[len(data) - EVENTS_CAP_BYTES // 2 :]
     nl = keep.find(b"\n")
     keep = keep[nl + 1 :] if nl != -1 else b""
     _write_new(root, "events.jsonl", keep, path)
+    return len(keep)
+
+
+def _mark_trimmed(root: Path) -> None:
     stamp = (datetime.now(UTC).isoformat() + "\n").encode()
     _write_new(root, "trimmed", stamp, root / "trimmed")
 
 
+def _event_line(record: dict) -> bytes:
+    return (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
+
+
+def _append(path: Path, data: bytes) -> tuple[int, int]:
+    fd = _open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+    try:
+        size = os.fstat(fd).st_size
+        # A killed writer can leave a partial last line. Isolate it from the next batch.
+        prefix = b"\n" if size and os.pread(fd, 1, size - 1) != b"\n" else b""
+        written = os.write(fd, prefix + data)
+        return size + written, max(0, written - len(prefix))
+    finally:
+        os.close(fd)
+
+
 def append_event(root: Path, record: dict) -> None:
     """Append one JSON line to events.jsonl under the lock; trim at the size cap."""
-    line = (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
+    line = _event_line(record)
     path = root / "events.jsonl"
     with _locked(root):
         try:
-            fd = _open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-            with os.fdopen(fd, "ab") as f:
-                f.write(line)
-                size = f.tell()
+            size, written = _append(path, line)
+            if written != len(line):
+                raise StateError(f"short event write in {root}")
             if size >= EVENTS_CAP_BYTES:
                 _trim(path, root)
+                _mark_trimmed(root)
         except OSError as e:
             raise StateError(f"cannot write events in {root}: {e.strerror}") from e
 
 
-def bump(root: Path, **counts: int) -> None:
-    """Add counts to counters.json under the lock."""
+def _validate_counts(host: str | None, counts: Mapping[str, int]) -> None:
     unknown = set(counts) - set(COUNTER_NAMES)
     if unknown:
         raise ValueError(f"unknown counter(s): {', '.join(sorted(unknown))}")
-    path = root / "counters.json"
+    if host is not None and host not in HOSTS:
+        raise ValueError("unknown observation host")
+
+
+def _bump(root: Path, host: str | None, counts: Mapping[str, int]) -> None:
+    totals, by_host = _read_counter_data(root)
+    for name, n in counts.items():
+        totals[name] = totals.get(name, 0) + n
+        if host is not None and (host == "pi" or name != "nested_results"):
+            scoped = by_host.setdefault(host, {})
+            scoped[name] = scoped.get(name, 0) + n
+    data = {**totals, "by_host": by_host}
+    _write_new(root, "counters.json", json.dumps(data).encode(), root / "counters.json")
+
+
+def bump(root: Path, *, host: str | None = None, **counts: int) -> None:
+    """Add counts to counters.json under the lock."""
+    _validate_counts(host, counts)
     with _locked(root):
-        current = read_counters(root)
-        for name, n in counts.items():
-            current[name] = current.get(name, 0) + n
         try:
-            _write_new(root, "counters.json", json.dumps(current).encode(), path)
+            _bump(root, host, counts)
         except OSError as e:
             raise StateError(f"cannot write counters in {root}: {e.strerror}") from e
+
+
+def record_result(root: Path, records: list[dict], *, host: str | None, **counts: int) -> set[str]:
+    """Append a result's records and then update its counters under one writer lock.
+
+    This is not atomic against process termination: a kill during the append may leave
+    partial records, and a kill after the append may leave records without their count.
+    Counters advance only after every record has been appended and survived trimming.
+    Return the finding IDs written and retained, even if the counter update fails.
+    """
+    _validate_counts(host, counts)
+    lines = [_event_line(record) for record in records]
+    data = b"".join(lines)
+    written = retained_from = 0
+    try:
+        with _locked(root):
+            if data:
+                path = root / "events.jsonl"
+                size, written = _append(path, data)
+                if written == len(data) and size >= EVENTS_CAP_BYTES:
+                    retained_from = len(data) - _trim(path, root)
+                    _mark_trimmed(root)
+            if written == len(data) and retained_from <= 0:
+                _bump(root, host, counts)
+    except (OSError, StateError):
+        pass  # The warning can still refer to any findings already on record.
+    recorded: set[str] = set()
+    offset = 0
+    for record, line in zip(records, lines, strict=True):
+        fid = record.get("finding_id")
+        if isinstance(fid, str) and offset >= retained_from and offset + len(line) <= written:
+            recorded.add(fid)
+        offset += len(line)
+    return recorded
 
 
 def read_events(root: Path) -> list[dict]:
@@ -211,16 +279,49 @@ def read_events_counted(root: Path) -> tuple[list[dict], int]:
     return events, rejected
 
 
-def read_counters(root: Path) -> dict[str, int]:
-    """Return the counters; an absent or unreadable file reads as empty."""
+def _counter_values(data: object, *, nested: bool = True) -> dict[str, int]:
+    if not isinstance(data, dict):
+        return {}
+    return {
+        name: value
+        for name, value in data.items()
+        if name in COUNTER_NAMES
+        and (nested or name != "nested_results")
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+        and value >= 0
+    }
+
+
+def _read_counter_data(root: Path) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
     try:
         data = json.loads(_read_bytes(root / "counters.json").decode("utf-8", "replace"))
-    except FileNotFoundError:
-        return {}
-    except ValueError:
-        return {}
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}, {}
     except OSError as e:
         raise StateError(f"cannot read counters in {root}: {e.strerror}") from e
     if not isinstance(data, dict):
-        return {}
-    return {k: v for k, v in data.items() if k in COUNTER_NAMES and isinstance(v, int)}
+        return {}, {}
+    scoped = data.get("by_host")
+    by_host = {
+        host: _counter_values(scoped[host], nested=host == "pi")
+        for host in HOSTS
+        if isinstance(scoped, dict) and host in scoped and isinstance(scoped[host], dict)
+    }
+    totals = {k: v for k, v in data.items() if k in COUNTER_NAMES and isinstance(v, int)}
+    return totals, by_host
+
+
+def read_counters(root: Path) -> dict[str, int]:
+    """Return the aggregate counters; an absent or broken file reads as empty."""
+    return _read_counter_data(root)[0]
+
+
+def read_host_counters(root: Path, host: str) -> tuple[dict[str, int], bool]:
+    """Return the selected host's counters and whether any counts are unattributed."""
+    totals, by_host = _read_counter_data(root)
+    unattributed = any(
+        total > sum(scoped.get(name, 0) for scoped in by_host.values())
+        for name, total in totals.items()
+    )
+    return by_host.get(host, {}), unattributed

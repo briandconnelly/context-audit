@@ -25,7 +25,7 @@ MODEL_NOTE = (
 OVERSIZED = MODEL_NOTE + " The saved copy of this result also holds flagged text."
 KEYS = {
     "ts", "session", "event", "tool_use_id", "transcript", "source_id", "finding_id",
-    "features", "severity", "rule_version", "digest", "locator", "outcome", "reason",
+    "features", "severity", "rule_version", "digest", "locator", "outcome", "reason", "host",
 }  # fmt: skip
 
 
@@ -69,8 +69,7 @@ def events(home: Path) -> list[dict]:
 
 
 def counters(home: Path) -> dict:
-    path = home / "counters.json"
-    return json.loads(path.read_text()) if path.exists() else {}
+    return hook.state.read_counters(home)
 
 
 def test_clean_result_prints_nothing_and_counts(tmp_path):
@@ -637,7 +636,7 @@ def test_pi_result_views(tmp_path, payload, view, kind):
     home = tmp_path / "state"
     p = run(home, payload)
     [finding] = events(home)
-    assert set(finding) == KEYS | {"host", "view", "parent_tool_use_id"}
+    assert set(finding) == KEYS | {"view", "parent_tool_use_id"}
     assert (finding["host"], finding["view"], finding["event"]) == ("pi", view, kind)
     assert finding["parent_tool_use_id"] is None
     assert counters(home) == {"results_delivered": 1, "fully_scanned": 1}
@@ -786,4 +785,46 @@ def test_unreadable_result_uses_launcher_host(tmp_path, args):
         assert (gap["host"], gap["view"], gap["parent_tool_use_id"]) == ("pi", None, None)
     else:
         assert set(gap) == KEYS
+        assert gap["host"] is None
     assert gap["reason"] == "undecodable-event"
+    assert hook.state.read_host_counters(home, "pi") == (
+        ({"results_delivered": 1, "not_scanned": 1}, False) if args else ({}, True)
+    )
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", "pi"])
+def test_hook_attributes_requests_and_findings(tmp_path, host):
+    home = tmp_path / "state"
+    pre = event("PreToolUse")
+    post = event(text=CANARY)
+    if host == "codex":
+        pre["turn_id"] = post["turn_id"] = "turn-1"
+    elif host == "pi":
+        pre = pi_event(hook_event_name="PreToolUse", turn_id="turn-1")
+        post = pi_event(CANARY, turn_id="turn-1")
+    assert run(home, pre).stdout == ""
+    warning = json.loads(run(home, post).stdout)["systemMessage"]
+    [finding] = events(home)
+    assert finding["host"] == host
+    assert finding["finding_id"] in warning
+    assert hook.state.read_host_counters(home, host) == (
+        {"calls_requested": 1, "results_delivered": 1, "fully_scanned": 1},
+        False,
+    )
+
+
+@pytest.mark.parametrize("target", ["events.jsonl", "counters.json"])
+def test_warning_reflects_whether_finding_survived_state_error(tmp_path, target):
+    home = tmp_path / "state"
+    home.mkdir()
+    (home / target).mkdir()
+    p = run(home, event(text=CANARY))
+    assert (p.returncode, p.stderr) == (0, "")
+    warning = json.loads(p.stdout)["systemMessage"]
+    if target == "events.jsonl":
+        assert "The evidence was not recorded or retained." in warning
+        assert "context-audit show" not in warning
+        assert counters(home) == {}
+    else:
+        [finding] = events(home)
+        assert f"context-audit show {finding['finding_id']}" in warning

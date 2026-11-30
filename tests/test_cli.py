@@ -164,8 +164,8 @@ def test_status_reports_unwritable_state(env, capsys, monkeypatch):
 
 def test_status_says_total_results_unknown(env, capsys):
     env["home"].mkdir()
-    state.bump(env["home"], calls_requested=3, results_delivered=2, not_scanned=1)
-    state.append_event(env["home"], {"event": "PostToolUse", "finding_id": None,
+    state.bump(env["home"], host="claude", calls_requested=3, results_delivered=2, not_scanned=1)
+    state.append_event(env["home"], {"event": "PostToolUse", "host": "claude", "finding_id": None,
                                      "outcome": "not_scanned", "reason": "depth"})  # fmt: skip
     (env["home"] / "trimmed").write_text("2026-11-22T00:00:00+00:00\n")
     assert run(env, "status") == 0
@@ -405,7 +405,7 @@ def test_unparseable_and_non_object_log_lines_are_counted(env, capsys):
 
 def test_scan_exit_code_counts_a_logged_high_finding(env, capsys):
     env["home"].mkdir()
-    state.append_event(env["home"], GOOD_LOG)
+    state.append_event(env["home"], {**GOOD_LOG, "host": "claude"})
     assert run(env, "scan", "--json") == 1
     rep = json.loads(capsys.readouterr().out)
     assert [f["finding_id"] for f in rep["findings"]] == ["f-0123456789ab"]
@@ -413,8 +413,8 @@ def test_scan_exit_code_counts_a_logged_high_finding(env, capsys):
 
 def test_status_shows_logged_high_findings(env, capsys):
     env["home"].mkdir()
-    state.append_event(env["home"], GOOD_LOG)
-    state.append_event(env["home"], {**GOOD_LOG, "finding_id": "f-0123456789ac",
+    state.append_event(env["home"], {**GOOD_LOG, "host": "claude"})
+    state.append_event(env["home"], {**GOOD_LOG, "host": "claude", "finding_id": "f-0123456789ac",
                                      "severity": "review"})  # fmt: skip
     assert run(env, "status") == 0
     out = capsys.readouterr().out
@@ -423,7 +423,73 @@ def test_status_shows_logged_high_findings(env, capsys):
 
 
 @pytest.mark.parametrize("command", ["status", "scan"])
-def test_codex_text_report_prints_shared_state_caveat_once(env, capsys, monkeypatch, command):
+def test_codex_text_report_prints_host_scope_once(env, capsys, monkeypatch, command):
     monkeypatch.setattr(Path, "home", lambda: env["tmp"])
     assert run(env, command, "--codex-dir", str(env["tmp"] / "codex")) == 0
     assert capsys.readouterr().out.count(report.CODEX_CAPABILITY) == 1
+
+
+@pytest.mark.parametrize(
+    "host, flags", [("claude", ()), ("codex", ("--codex",)), ("pi", ("--pi",))]
+)
+def test_reports_select_host_observations(env, capsys, monkeypatch, host, flags):
+    monkeypatch.setattr(Path, "home", lambda: env["tmp"])
+    monkeypatch.setenv("CODEX_HOME", str(env["tmp"] / "codex"))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(env["tmp"] / "pi"))
+    monkeypatch.setattr(cli, "installed_pi_version", lambda: None)
+    root = state.ensure_state(env["home"])
+    ids = {}
+    for n, member in enumerate(state.HOSTS, 1):
+        fid = ids[member] = f"f-{n:012x}"
+        records = [{**GOOD_LOG, "host": member, "finding_id": fid}]
+        records.extend(
+            {"event": "PostToolUse", "host": member, "reason": "depth"} for _ in range(n + 1)
+        )
+        state.record_result(root, records, host=member, results_delivered=n, partly_scanned=n)
+    count = state.HOSTS.index(host) + 1
+
+    assert run(env, "status", *flags) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert f"results_delivered: {count}" in out and f"depth: {count + 1}" in out
+    assert "Logged high findings: 1" in out and ids[host] in out
+    assert all(fid not in out for member, fid in ids.items() if member != host)
+    assert report.NOTHING_OBSERVED not in out
+    assert report.UNATTRIBUTED_OBSERVATIONS not in out
+
+    assert run(env, "scan", "--json", *flags) == cli.EXIT_HIGH
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["observation"]["results_delivered"] == count
+    assert rep["observation"]["gap_records"] == count + 1
+    assert [f["finding_id"] for f in rep["findings"]] == [ids[host]]
+    assert report.NOTHING_OBSERVED not in rep["messages"]
+    assert report.UNATTRIBUTED_OBSERVATIONS not in rep["messages"]
+
+    shown = []
+    monkeypatch.setattr(cli, "_show_tool", lambda record, *_: shown.append(record["host"]))
+    assert run(env, "show", ids["codex" if host == "claude" else "claude"], *flags) == cli.EXIT_OK
+    assert shown == ["codex" if host == "claude" else "claude"]
+
+
+@pytest.mark.parametrize("flags", [(), ("--codex",), ("--pi",)])
+@pytest.mark.parametrize("legacy", ["counts", "records"])
+def test_legacy_observations_remain_unattributed(env, capsys, monkeypatch, flags, legacy):
+    monkeypatch.setattr(Path, "home", lambda: env["tmp"])
+    monkeypatch.setenv("CODEX_HOME", str(env["tmp"] / "codex"))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(env["tmp"] / "pi"))
+    monkeypatch.setattr(cli, "installed_pi_version", lambda: None)
+    root = state.ensure_state(env["home"])
+    if legacy == "counts":
+        (root / "counters.json").write_text('{"results_delivered": 1, "partly_scanned": 1}')
+    else:
+        state.append_event(root, GOOD_LOG)
+        state.append_event(root, {"event": "PostToolUse", "reason": "depth"})
+    assert run(env, "status", *flags) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "Gap records: none" in out and "Logged high findings: 0" in out
+    assert report.UNATTRIBUTED_OBSERVATIONS in out and report.NOTHING_OBSERVED in out
+    assert run(env, "scan", "--json", *flags) == cli.EXIT_OK
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["observation"]["results_delivered"] == rep["observation"]["gap_records"] == 0
+    assert rep["findings"] == []
+    assert report.UNATTRIBUTED_OBSERVATIONS in rep["messages"]
+    assert report.NOTHING_OBSERVED in rep["messages"]
