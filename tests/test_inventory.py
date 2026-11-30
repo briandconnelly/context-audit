@@ -908,6 +908,18 @@ def test_pi_package_dir_symlink_inside_the_package_is_followed(tmp_path, monkeyp
     assert names(sources, "command") == {"linked-prompt"}
 
 
+def test_pi_package_dir_symlink_to_the_package_itself_is_followed(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    pkg = project / ".pi" / "npm" / "node_modules" / "p"
+    write(pkg / "SKILL.md", skill("d", "x"))
+    (pkg / "skills").mkdir(parents=True)
+    (pkg / "skills" / "p").symlink_to(pkg)
+    write(project / ".pi" / "settings.json", json.dumps({"packages": ["npm:p"]}))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {"p"}
+    assert not skipped(sources)
+
+
 def test_pi_skill_symlinks_inside_and_outside_the_root(tmp_path, monkeypatch):
     home, agent, project = pi_env(tmp_path, monkeypatch)
     write(agent / "store" / "kept" / "SKILL.md", skill("d", "x"))
