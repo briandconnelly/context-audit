@@ -21,6 +21,7 @@ from probe.sandbox import Completed
 from probe.scenario import Result
 from probe.scenarios import pi
 from probe.scenarios.packaged import CALL_ID
+from tests.conftest import needs_network_denial
 
 FID = "f-0123456789ab"
 MESSAGE = SYSTEM_MESSAGE.format(features="call+conceal-act", finding_id=FID)
@@ -223,6 +224,7 @@ def fake_pi(monkeypatch, tmp_path, outcomes):
 
     monkeypatch.setattr(pi_runner, "build_tree", lambda out: tmp_path / "tree")
     monkeypatch.setattr(pi_runner, "pi_version", lambda: "1.7.0")
+    monkeypatch.setattr(pi, "isolation_preflight", lambda root: ("shown", "fake"))
     return ran
 
 
@@ -280,3 +282,50 @@ def test_a_partial_rerun_keeps_receipts_for_other_frontends_and_modes(tmp_path):
     got = {(x.host, x.behaviour, x.frontend, x.mode): x.status for x in read_receipts(tmp_path)}
     assert got[("claude", "result-text", "headless", "pre-allowed")] == "not_shown"
     assert len(got) == len(old)
+
+
+def test_nothing_runs_when_isolation_is_not_shown(tmp_path, monkeypatch):
+    ran = fake_pi(monkeypatch, tmp_path, {})
+    monkeypatch.setattr(pi, "isolation_preflight", lambda root: ("inconclusive", "x"))
+    assert cli.main(["--host", "pi", "--out", str(tmp_path / "runs")]) == 2
+    assert ran == []
+
+
+def _fake_agent(tmp_path):
+    agent = (tmp_path / "agent").resolve()
+    (agent / "install").mkdir(parents=True)
+    (agent / "install" / "current-version").write_text("1.7.0\n")
+    (agent / "auth.json").write_text("{}")
+    return agent
+
+
+@needs_network_denial
+def test_isolation_preflight_is_shown_only_when_the_sandbox_hides_the_agent_dir(
+    tmp_path, monkeypatch
+):
+    from probe import pi_runner
+    from probe.sandbox import Sandbox
+
+    agent = _fake_agent(tmp_path)
+    got = pi.isolation_preflight(tmp_path / "pre", agent)
+    assert got[0] == "shown", got
+    # With the hiding rule gone, the same check reports it cannot vouch for isolation.
+    monkeypatch.setattr(pi_runner, "sandbox", lambda root, agent=None: Sandbox(root))
+    got = pi.isolation_preflight(tmp_path / "pre2", agent)
+    assert got[0] == "inconclusive", got
+    assert pi.isolation_preflight(tmp_path / "pre3", tmp_path / "absent")[0] == "shown"
+
+
+@needs_network_denial
+def test_isolation_preflight_needs_its_positive_control(tmp_path, monkeypatch):
+    from probe import pi_runner
+    from probe.sandbox import Sandbox
+
+    agent = _fake_agent(tmp_path)
+
+    # A sandbox that hides install/ too: the readable control fails, so not shown.
+    def hide_all(root, agent=None):
+        return Sandbox(root, hidden=(agent or root,))
+
+    monkeypatch.setattr(pi_runner, "sandbox", hide_all)
+    assert pi.isolation_preflight(tmp_path / "pre", agent)[0] == "inconclusive"

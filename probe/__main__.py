@@ -72,6 +72,12 @@ def _main_pi(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     receipts_home = _receipts_home(args, parser)
     out = (args.out or Path("runs") / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-pi")).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    # Before pi runs at all: the sandbox must be shown to hide the real agent directory.
+    hidden, why = pi.isolation_preflight(out / "isolation")
+    print(f"pi-isolation: {hidden} - {why}", flush=True)
+    if hidden != "shown":
+        print("stopping: isolation was not shown; ask the owner before going further", flush=True)
+        return 2
     tree = pi_runner.build_tree(out)
     every = pi.scenarios(tree)
     routing = every[0].name

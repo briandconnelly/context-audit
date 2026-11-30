@@ -51,9 +51,11 @@ def pi_launcher() -> str:
     return os.path.realpath(found)
 
 
-def sandbox(root: Path) -> Sandbox:
-    """The probe sandbox, with the real agent directory hidden except pi's own code."""
-    agent = REAL_AGENT.resolve() if REAL_AGENT.exists() else REAL_AGENT
+def sandbox(root: Path, *, agent: Path | None = None) -> Sandbox:
+    """The probe sandbox, with the real agent directory (``agent``, for tests) hidden except
+    pi's own code."""
+    agent = agent or REAL_AGENT
+    agent = agent.resolve() if agent.exists() else agent
     readable = tuple(p for p in (agent / "install", agent / "bin") if p.exists())
     hidden = (agent,) if agent.exists() else ()
     return Sandbox(root, hidden=hidden, readable=readable if hidden else ())

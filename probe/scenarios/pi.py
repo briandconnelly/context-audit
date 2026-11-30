@@ -28,6 +28,7 @@ from context_audit.receipts import Receipt
 from probe import checks, pi_runner
 from probe.fake_mcp import DIRECTIVE, DIRECTIVE_BIG_SIZE
 from probe.pty_runner import _squash
+from probe.sandbox import Sandbox
 from probe.scenario import Outcome, Result
 from probe.scenarios.packaged import (
     BUDGET_REASONS,
@@ -157,9 +158,9 @@ def _expected_message(event: dict) -> str:
 
 
 def check_routing(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
-    """Shown when every request reached the stub with the synthetic key, pi exited 0, the
-    session was saved in the fresh agent directory, and the real agent directory is hidden
-    from the sandbox while pi's own code is readable."""
+    """Shown when every request reached the stub with the synthetic key, pi exited 0, and the
+    session was saved in the fresh agent directory. (The sandbox's hiding of the real agent
+    directory is checked before pi first runs, by `isolation_preflight`.)"""
     auths = sorted({r["auth"] for r in ev.requests})
     scripted = [r for r in ev.requests if r["scripted"]]
     if any(r["auth"] != "synthetic" for r in ev.requests):
@@ -171,34 +172,37 @@ def check_routing(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
     sessions = list((ev.agent / "sessions").rglob("*.jsonl"))
     if not sessions:
         return "inconclusive", "no session was saved in the fresh agent directory"
-    hidden, readable = sandbox_hides_the_real_agent_dir(ev.run_dir / "hide-check")
-    if hidden is None:
-        note = "no real agent directory to hide"
-    elif not hidden or not readable:
-        return "inconclusive", f"real agent dir hidden: {hidden}; pi's code readable: {readable}"
-    else:
-        note = "the real agent directory is hidden and pi's code readable"
     return "shown", (
         f"{len(ev.requests)} requests, all to /v1/messages with the synthetic key; "
-        f"{len(sessions)} session file(s) in the fresh agent directory; {note}"
+        f"{len(sessions)} session file(s) in the fresh agent directory"
     )
 
 
-def sandbox_hides_the_real_agent_dir(root: Path) -> tuple[bool | None, bool]:
-    """Inside the pi sandbox: (a probe read of the real settings file failed, a read of pi's
-    install marker succeeded). The read that must succeed shows the check can see a read; the
-    first is None when there is no real agent directory. Nothing read is kept or printed."""
-    agent = pi_runner.REAL_AGENT
-    box = pi_runner.sandbox(root)
-    marker = agent / "install" / "current-version"
-    readable = marker.is_file() and box.run(
-        ["head", "-c", "1", str(marker)], cwd=root, timeout=10
-    ).exit == 0  # fmt: skip
-    targets = [p for p in (agent / "settings.json", agent / "auth.json") if p.exists()]
-    if not targets:
-        return None, readable
-    done = [box.run(["head", "-c", "1", str(t)], cwd=root, timeout=10) for t in targets]
-    return all(d.exit not in (0, None) for d in done), readable
+def _lists(box, path: Path, root: Path) -> bool:
+    """Whether ``ls`` can list ``path`` inside ``box``; names go to /dev/null, and no file
+    under ``path`` is opened."""
+    argv = ["/bin/sh", "-c", 'exec ls -- "$1" >/dev/null 2>&1', "sh", str(path)]
+    return box.run(argv, cwd=root, timeout=10).exit == 0
+
+
+def isolation_preflight(root: Path, agent: Path | None = None) -> tuple[Outcome, str]:
+    """Before pi runs: shown when the pi sandbox cannot list the real agent directory, while
+    the same listing works outside the sandbox (so the denial is the sandbox's) and inside it
+    for a readable path (install/, else the run's own directory: so a listing can succeed).
+    Lists names only, discarded; never opens a settings, auth or session file."""
+    agent = agent or pi_runner.REAL_AGENT
+    if not agent.exists():
+        return "shown", "no real agent directory exists, so there is nothing to hide"
+    agent = agent.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    box = pi_runner.sandbox(root, agent=agent)
+    control = agent / "install" if (agent / "install").is_dir() else root
+    outside = _lists(Sandbox(root / "plain"), agent, root)
+    denied = not _lists(box, agent, root)
+    readable = _lists(box, control, root)
+    detail = (f"listing the real agent directory: outside the pi sandbox {outside}, inside it "
+              f"{not denied}; listing {control.name}/ inside it: {readable}")  # fmt: skip
+    return ("shown" if outside and denied and readable else "inconclusive"), detail
 
 
 def scan_check(tool: str, *, nested: bool = False) -> PiCheck:
