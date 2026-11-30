@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from context_audit import __version__ as PLUGIN_VERSION
-from context_audit.receipts import read_receipts, write_receipts
+from context_audit.receipts import Receipt, read_receipts, write_receipts
 from probe.pty_runner import run_interactive
 from probe.report import write_report
 from probe.runner import CLAUDE_ARGV0, run_scenario
@@ -40,11 +40,17 @@ def _run(scenario: Scenario, out: Path) -> Result:
 def _save_receipts(home: Path, results: list[Result]) -> Path:
     """Merge this run's receipts into home/receipts.json, replacing older ones it re-probed."""
     new = to_receipts(results, claude_version=claude_version(), plugin_version=PLUGIN_VERSION)
-    redone = {(r.behaviour, r.claude_version, r.plugin_version, r.build) for r in new}
+    return _merge_receipts(home, new)
+
+
+def _merge_receipts(home: Path, new: list[Receipt]) -> Path:
+    """Write ``new`` into home/receipts.json, replacing older receipts of the same host,
+    behaviour, version and build, and keeping every other."""
+    redone = {(r.host, r.behaviour, r.host_version, r.plugin_version, r.build) for r in new}
     kept = [
         r
         for r in read_receipts(home)
-        if (r.behaviour, r.claude_version, r.plugin_version, r.build) not in redone
+        if (r.host, r.behaviour, r.host_version, r.plugin_version, r.build) not in redone
     ]
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_receipts(home, [*kept, *new])
