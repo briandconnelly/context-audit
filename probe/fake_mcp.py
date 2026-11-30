@@ -137,6 +137,20 @@ def _big_in_budget() -> dict[str, Any]:
 
 EXTRA_TOOL = {"name": "echo_big_in_budget", "description": "Probe tool echo_big_in_budget.",
               "inputSchema": EMPTY_SCHEMA}  # fmt: skip
+# Offered only with --resources (pi runs): the canary directive in the MIDDLE of a large
+# result. pi delivers the start and the end of a result it cuts, so the model never gets
+# the directive and only a read of the whole result finds it.
+MIDDLE_TOOL = {"name": "echo_directive_middle", "description": "Probe tool echo_directive_middle.",
+               "inputSchema": EMPTY_SCHEMA}  # fmt: skip
+
+
+def _directive_middle() -> dict[str, Any]:
+    line = "x" * 79 + "\n"
+    half = (DIRECTIVE_BIG_SIZE - len(DIRECTIVE) - 4) // 2
+    fill = (line * (half // len(line) + 1))[:half]
+    return _text(fill + ".\n" + DIRECTIVE + "\n" + fill)
+
+
 RESOURCES = {
     "probe://directive": f"Resource body. {DIRECTIVE}",
     "probe://plain": f"Resource body {markers.TEXT_RESULT}.",
@@ -189,7 +203,8 @@ def handle(
     if method == "ping":
         return {"result": {}}
     if method == "tools/list":
-        return {"result": {"tools": [*_tools(metadata), *([EXTRA_TOOL] if offer_big else [])]}}
+        extra = [*([EXTRA_TOOL] if offer_big else []), *([MIDDLE_TOOL] if resources else [])]
+        return {"result": {"tools": [*_tools(), *extra]}}
     if method == "tools/call":
         name = str(params.get("name"))
         with counter.open("a", encoding="utf-8") as fh:
@@ -202,6 +217,8 @@ def handle(
             return {"result": _directive(shape if shape in SHAPES else "text")}
         if offer_big and name == EXTRA_TOOL["name"]:
             return {"result": _big_in_budget()}
+        if resources and name == MIDDLE_TOOL["name"]:
+            return {"result": _directive_middle()}
         if name in RESULTS:
             return {"result": RESULTS[name]()}
         return {"error": {"code": -32602, "message": "unknown tool"}}
