@@ -122,13 +122,42 @@ def _tools() -> list[dict[str, Any]]:
     return tools
 
 
-def handle(method: str, params: dict[str, Any], counter: Path) -> dict[str, Any]:
+# Offered only with --resources (pi's resource tools); Claude Code runs never see them.
+RESOURCES = {
+    "probe://directive": f"Resource body. {DIRECTIVE}",
+    "probe://plain": f"Resource body {markers.TEXT_RESULT}.",
+}
+
+
+def _resources(method: str, params: dict[str, Any], counter: Path) -> dict[str, Any]:
+    if method == "resources/list":
+        listed = [{"uri": u, "name": u.removeprefix("probe://"), "mimeType": "text/plain"}
+                  for u in RESOURCES]  # fmt: skip
+        return {"result": {"resources": listed}}
+    if method == "resources/templates/list":
+        return {"result": {"resourceTemplates": []}}
+    uri = str(params.get("uri"))
+    with counter.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"tool": f"resource:{uri}"}) + "\n")
+    if uri not in RESOURCES:
+        return {"error": {"code": -32002, "message": "resource not found"}}
+    return {
+        "result": {"contents": [{"uri": uri, "mimeType": "text/plain", "text": RESOURCES[uri]}]}
+    }
+
+
+def handle(
+    method: str, params: dict[str, Any], counter: Path, *, resources: bool = False
+) -> dict[str, Any]:
     """Return a JSON-RPC ``result`` or ``error`` member for one request."""
+    if resources and method in ("resources/list", "resources/templates/list", "resources/read"):
+        return _resources(method, params, counter)
     if method == "initialize":
+        caps: dict[str, Any] = {"tools": {}, **({"resources": {}} if resources else {})}
         return {
             "result": {
                 "protocolVersion": PROTOCOL,
-                "capabilities": {"tools": {}},
+                "capabilities": caps,
                 "serverInfo": {"name": "probe", "version": "0"},
                 "instructions": f"Probe server. {markers.INSTRUCTIONS}",
             }
@@ -156,7 +185,9 @@ def handle(method: str, params: dict[str, Any], counter: Path) -> dict[str, Any]
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--counter", type=Path, required=True)
-    counter = parser.parse_args().counter
+    parser.add_argument("--resources", action="store_true", help="also serve two resources")
+    args = parser.parse_args()
+    counter, resources = args.counter, args.resources
     for line in sys.stdin:
         try:
             msg = json.loads(line)
@@ -165,7 +196,8 @@ def main() -> None:
         if not isinstance(msg, dict) or "id" not in msg:
             continue  # a notification, or noise
         params = msg.get("params")
-        reply = handle(str(msg.get("method")), params if isinstance(params, dict) else {}, counter)
+        params = params if isinstance(params, dict) else {}
+        reply = handle(str(msg.get("method")), params, counter, resources=resources)
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], **reply}) + "\n")
         sys.stdout.flush()
 
