@@ -27,7 +27,12 @@ packages = ["context_audit"]
 "extensions/context-audit.ts" = "context_audit/_runtime/extensions/context-audit.ts"
 
 [tool.hatch.build.targets.sdist]
-only-include = ["context_audit", "README.md", "LICENSE", "pyproject.toml"]
+# Every wheel force-include source too, so a wheel built from the sdist carries them.
+only-include = [
+  "context_audit", "README.md", "LICENSE", "pyproject.toml",
+  "hooks/hooks.json", "bin/context-audit", "bin/context-audit-hook",
+  "package.json", "extensions/context-audit.ts",
+]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.9", "ty"]
