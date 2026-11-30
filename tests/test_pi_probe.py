@@ -152,8 +152,17 @@ def test_clean_check_fails_on_a_finding_or_shown_text(tmp_path):
     assert check(evidence(tmp_path / "d", calls=["echo_text"]))[0] == "inconclusive"
 
 
+def test_no_python_scenario_makes_two_calls_and_needs_both():
+    (s,) = [x for x in pi.scenarios(Path("/tree")) if x.name == "pi-no-python-notice"]
+    ids = [c.id for reply in s.script for c in reply.tool_calls]
+    assert len(ids) == 2 and len(set(ids)) == 2
+
+
 def test_no_python_checks(tmp_path):
-    kw = {"calls": ["echo_directive"]}
+    one = pi.check_no_python(evidence(tmp_path / "one", stderr=pi.NO_PYTHON,
+                                      calls=["echo_directive"]))  # fmt: skip
+    assert one[0] == "inconclusive", one  # one call cannot show "once"
+    kw = {"calls": ["echo_directive", "echo_text"]}
     assert pi.check_no_python(evidence(tmp_path / "a", stderr=pi.NO_PYTHON + "\n", **kw))[0] == (
         "shown"
     )

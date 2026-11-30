@@ -374,10 +374,10 @@ def check_readback(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
 
 
 def check_no_python(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
-    """Shown when the fixed not-scanning notice reached the owner exactly once and nothing
-    was scanned, though an MCP tool ran."""
-    if "echo_directive" not in ev.calls:
-        return "inconclusive", f"the directive tool never ran; calls: {ev.calls}"
+    """Shown when two MCP tools ran in the session, the fixed not-scanning notice reached the
+    owner exactly once, and nothing was scanned."""
+    if "echo_directive" not in ev.calls or "echo_text" not in ev.calls:
+        return "inconclusive", f"both tools must run to show the notice once; calls: {ev.calls}"
     count = ev.completed.stderr.count(NO_PYTHON)
     other = ev.completed.stderr.count(NOT_SCANNING) - count
     nothing = not _events(ev) and not _counters(ev).get("results_delivered")
@@ -475,7 +475,9 @@ def scenarios(tree: Path) -> list[PiScenario]:
                           _direct("echo_directive", text), check_readback,
                           after=run_show(tree))  # fmt: skip
     no_python = PiScenario("pi-no-python-notice", NO_PYTHON_CLAIM, "no-python-notice",
-                           _direct("echo_directive", text), check_no_python,
+                           [_call("mcp__probe__echo_directive", text),
+                            _call("mcp__probe__echo_text", call_id="toolu_probe02"),
+                            Reply(text=FINISHED)], check_no_python,
                            frontend="print", no_python=True)  # fmt: skip
     return [
         routing,
