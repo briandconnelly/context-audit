@@ -303,22 +303,32 @@ def _load_jsonl(path: Path) -> list[Item]:
 
 
 def _receipt_status(path: Path) -> str | None:
-    """The transcript-readback receipt's status, or "other build" when every such receipt
-    was taken on another build of the plugin (R5); None when there is none."""
+    """The Claude Code transcript-readback receipt's status, or "other build" when every such
+    receipt was taken on another build of the plugin (R5); None when there is none. Receipts
+    are read with the validating reader; pi receipts are ignored (a record with no host is a
+    legacy Claude Code receipt). Disagreeing current-build receipts give the least favourable
+    status, so the answer does not depend on their order."""
     from context_audit import __version__
-    from context_audit.receipts import build_digest
+    from context_audit.receipts import build_digest, receipt_from_json
 
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    items = data.get("receipts") if isinstance(data, dict) else None
     found = None
-    for r in data.get("receipts", []):
-        if r.get("behaviour") != "transcript-readback":
+    current: list[str] = []
+    for item in items if isinstance(items, list) else []:
+        r = receipt_from_json(item)
+        if r is None or r.host != "claude" or r.behaviour != "transcript-readback":
             continue
-        if r.get("build") == build_digest() and r.get("plugin_version") == __version__:
-            return str(r.get("status"))
-        found = "other build"
+        if r.build == build_digest() and r.plugin_version == __version__:
+            current.append(r.status)
+        else:
+            found = "other build"
+    for status in ("not_shown", "inconclusive", "shown"):
+        if status in current:
+            return status
     return found
 
 

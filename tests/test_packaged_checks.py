@@ -236,7 +236,8 @@ def test_to_receipts_maps_names_and_frontends():
         ("result-text", "shown", "headless"),
         ("direct-message", "not_shown", "terminal"),
     ]
-    assert [r.permission_mode for r in got] == ["pre-allowed", "default"]
+    assert [r.mode for r in got] == ["pre-allowed", "default"]
+    assert {r.host for r in got} == {"claude"}
 
 
 def test_every_capability_behaviour_has_one_packaged_scenario():

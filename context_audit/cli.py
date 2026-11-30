@@ -28,12 +28,18 @@ from context_audit.inventory import (  # noqa: E402
     enumerate_sources,
     read_source,
 )
-from context_audit.receipts import capability, installed_claude_version  # noqa: E402
+from context_audit.receipts import (  # noqa: E402
+    capability,
+    installed_claude_version,
+    installed_pi_version,
+)
 from context_audit.report import (  # noqa: E402
     CAPABILITY_SCOPE,
     CODEX_CAPABILITY,
     FINDING_ID,
     PI_CAPABILITY,
+    PI_CAPABILITY_SCOPE,
+    PI_VERSION_UNKNOWN,
     READ_KINDS,
     TOOL_SURFACES,
     TOTAL_UNKNOWN,
@@ -106,10 +112,15 @@ def _open_state() -> Path:
 
 
 def _capability(root: Path, args: argparse.Namespace) -> dict:
-    """model_report arguments from the receipts that match the installed Claude Code and
-    this plugin."""
+    """model_report arguments from the receipts that match the installed host (Claude Code or
+    pi) and this plugin."""
     if args.pi or args.pi_dir is not None:
-        return {"pi": True}
+        pi_version = installed_pi_version()
+        return {
+            "pi": True,
+            "capability": capability(root, pi_version, __version__, host="pi"),
+            "pi_version_known": pi_version is not None,
+        }
     if args.codex or args.codex_dir is not None:
         return {"codex": True}
     version = installed_claude_version()
@@ -144,14 +155,19 @@ def _print_selftest(results: list[SelfTest]) -> None:
         print(f"  {t.entry}: {verdict} (missed {len(t.missed)}, flagged {len(t.flagged)})")
 
 
-_CAPABILITY_MESSAGES = (CAPABILITY_SCOPE, CODEX_CAPABILITY, PI_CAPABILITY, VERSION_UNKNOWN)
+_CAPABILITY_MESSAGES = (
+    CAPABILITY_SCOPE, CODEX_CAPABILITY, PI_CAPABILITY, PI_CAPABILITY_SCOPE, VERSION_UNKNOWN,
+    PI_VERSION_UNKNOWN,
+)  # fmt: skip
 
 
 def _print_coverage(rep: dict) -> None:
     print("Capability (per behaviour):")
     for c in rep["capability"]:
         where = ""
-        if c["status"] != "unverified":
+        if c["status"] != "unverified" and "exposure" in c:
+            where = f" ({c['frontend']}, {c['exposure']} exposure)"
+        elif c["status"] != "unverified":
             mode = c["permission_mode"] + (" mode" if c["permission_mode"] == "default" else "")
             where = f" ({c['frontend']}, {mode})"
         print(f"  {c['behaviour']}: {c['status']}{where}")

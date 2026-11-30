@@ -27,18 +27,46 @@ class Completed:
     timed_out: bool
 
 
-def network_denial() -> list[str] | None:
+def _quote(path: Path) -> str:
+    text = str(path)
+    if '"' in text or "\\" in text or not path.is_absolute():
+        raise ValueError(f"cannot put this path in a sandbox profile: {text!r}")
+    return f'"{text}"'
+
+
+def profile(hidden: tuple[Path, ...] = (), readable: tuple[Path, ...] = ()) -> str:
+    """MACOS_PROFILE, plus: nothing under each ``hidden`` directory can be read or written,
+    except that each ``readable`` subdirectory can be read (and each hidden directory's own
+    metadata, so a path through it resolves). Only ever narrows what MACOS_PROFILE allows."""
+    rules = [MACOS_PROFILE]
+    for h in hidden:
+        rules.append(f"(deny file-read* file-write* (subpath {_quote(h)}))")
+        rules.append(f"(allow file-read-metadata (literal {_quote(h)}))")
+    rules += [f"(allow file-read* (subpath {_quote(r)}))" for r in readable]
+    return "".join(rules)
+
+
+def network_denial(
+    hidden: tuple[Path, ...] = (), readable: tuple[Path, ...] = ()
+) -> list[str] | None:
     """The argv prefix that denies non-loopback outbound traffic, or None when unavailable."""
-    if platform.system() == "Darwin" and shutil.which("sandbox-exec"):
-        return ["sandbox-exec", "-p", MACOS_PROFILE]
+    found = shutil.which("sandbox-exec") if platform.system() == "Darwin" else None
+    if found:
+        # By absolute path, so a run whose PATH leaves out /usr/bin still starts.
+        return [found, "-p", profile(hidden, readable)]
     return None
 
 
 class Sandbox:
     """Throwaway home and Claude Code profile under ``root``."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self, root: Path, *, hidden: tuple[Path, ...] = (), readable: tuple[Path, ...] = ()
+    ) -> None:
+        """``hidden`` and ``readable`` narrow file access further; see `profile`."""
         self.root = root
+        self.hidden = hidden
+        self.readable = readable
         for name in DIRS:
             (root / name).mkdir(parents=True, exist_ok=True)
 
@@ -58,7 +86,7 @@ class Sandbox:
         }
 
     def wrap(self, argv: list[str]) -> list[str]:
-        denial = network_denial()
+        denial = network_denial(self.hidden, self.readable)
         if denial is None:
             raise RuntimeError("no network denial available; refusing to run unsandboxed")
         return [*denial, *argv]

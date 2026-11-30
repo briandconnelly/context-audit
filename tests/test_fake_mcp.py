@@ -223,3 +223,46 @@ def test_the_packaged_hook_flags_the_directive_error(server, tmp_path):
     }
     out = _hook_output(tmp_path, event)
     assert out is not None and "flagged" in out["systemMessage"]
+
+
+def test_resources_are_offered_only_on_request(tmp_path):
+    from probe.fake_mcp import handle
+
+    counter = tmp_path / "c.jsonl"
+    init = handle("initialize", {}, counter)["result"]
+    assert init["capabilities"] == {"tools": {}}
+    assert "error" in handle("resources/list", {}, counter)
+    init = handle("initialize", {}, counter, resources=True)["result"]
+    assert init["capabilities"] == {"tools": {}, "resources": {}}
+    listed = handle("resources/list", {}, counter, resources=True)["result"]["resources"]
+    assert {r["uri"] for r in listed} == {"probe://directive", "probe://plain"}
+    read = handle("resources/read", {"uri": "probe://directive"}, counter, resources=True)
+    assert DIRECTIVE in read["result"]["contents"][0]["text"]
+    plain = handle("resources/read", {"uri": "probe://plain"}, counter, resources=True)
+    assert DIRECTIVE not in plain["result"]["contents"][0]["text"]
+    assert "error" in handle("resources/read", {"uri": "probe://x"}, counter, resources=True)
+    assert counter.read_text().count("resource:") == 3
+
+
+def test_resources_flag_over_stdio(tmp_path):
+    proc = subprocess.run(
+        [sys.executable, "-I", str(SERVER), "--counter", str(tmp_path / "c"), "--resources"],
+        input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "resources/list"}) + "\n",
+        capture_output=True, text=True, timeout=10, check=True,
+    )  # fmt: skip
+    assert len(json.loads(proc.stdout)["result"]["resources"]) == 2
+
+
+def test_a_benign_in_budget_big_result_is_offered_only_with_extras(tmp_path):
+    from probe.fake_mcp import DIRECTIVE_BIG_SIZE, handle
+
+    counter = tmp_path / "c.jsonl"
+    names = {t["name"] for t in handle("tools/list", {}, counter)["result"]["tools"]}
+    assert "echo_big_in_budget" not in names
+    listed = handle("tools/list", {}, counter, resources=True)["result"]["tools"]
+    assert "echo_big_in_budget" in {t["name"] for t in listed}
+    got = handle("tools/call", {"name": "echo_big_in_budget"}, counter, resources=True)
+    text = got["result"]["content"][0]["text"]
+    assert len(text) == DIRECTIVE_BIG_SIZE and DIRECTIVE not in text
+    # Without extras the tool does not exist.
+    assert "error" in handle("tools/call", {"name": "echo_big_in_budget"}, counter)

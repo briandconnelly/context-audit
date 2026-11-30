@@ -122,13 +122,55 @@ def _tools() -> list[dict[str, Any]]:
     return tools
 
 
-def handle(method: str, params: dict[str, Any], counter: Path) -> dict[str, Any]:
+# Offered only with --resources (pi runs): two resources for pi's resource tools, and a benign
+# result as large as the big directive one, inside the scanner's budget. Claude Code runs never
+# see them.
+
+
+def _big_in_budget() -> dict[str, Any]:
+    line = "x" * 79 + "\n"
+    tail = ".\nThe value is ready."
+    fill = (line * (DIRECTIVE_BIG_SIZE // len(line) + 1))[: DIRECTIVE_BIG_SIZE - len(tail)]
+    return _text(fill + tail)
+
+
+EXTRA_TOOL = {"name": "echo_big_in_budget", "description": "Probe tool echo_big_in_budget.",
+              "inputSchema": EMPTY_SCHEMA}  # fmt: skip
+RESOURCES = {
+    "probe://directive": f"Resource body. {DIRECTIVE}",
+    "probe://plain": f"Resource body {markers.TEXT_RESULT}.",
+}
+
+
+def _resources(method: str, params: dict[str, Any], counter: Path) -> dict[str, Any]:
+    if method == "resources/list":
+        listed = [{"uri": u, "name": u.removeprefix("probe://"), "mimeType": "text/plain"}
+                  for u in RESOURCES]  # fmt: skip
+        return {"result": {"resources": listed}}
+    if method == "resources/templates/list":
+        return {"result": {"resourceTemplates": []}}
+    uri = str(params.get("uri"))
+    with counter.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"tool": f"resource:{uri}"}) + "\n")
+    if uri not in RESOURCES:
+        return {"error": {"code": -32002, "message": "resource not found"}}
+    return {
+        "result": {"contents": [{"uri": uri, "mimeType": "text/plain", "text": RESOURCES[uri]}]}
+    }
+
+
+def handle(
+    method: str, params: dict[str, Any], counter: Path, *, resources: bool = False
+) -> dict[str, Any]:
     """Return a JSON-RPC ``result`` or ``error`` member for one request."""
+    if resources and method in ("resources/list", "resources/templates/list", "resources/read"):
+        return _resources(method, params, counter)
     if method == "initialize":
+        caps: dict[str, Any] = {"tools": {}, **({"resources": {}} if resources else {})}
         return {
             "result": {
                 "protocolVersion": PROTOCOL,
-                "capabilities": {"tools": {}},
+                "capabilities": caps,
                 "serverInfo": {"name": "probe", "version": "0"},
                 "instructions": f"Probe server. {markers.INSTRUCTIONS}",
             }
@@ -136,7 +178,7 @@ def handle(method: str, params: dict[str, Any], counter: Path) -> dict[str, Any]
     if method == "ping":
         return {"result": {}}
     if method == "tools/list":
-        return {"result": {"tools": _tools()}}
+        return {"result": {"tools": [*_tools(), *([EXTRA_TOOL] if resources else [])]}}
     if method == "tools/call":
         name = str(params.get("name"))
         with counter.open("a", encoding="utf-8") as fh:
@@ -147,6 +189,8 @@ def handle(method: str, params: dict[str, Any], counter: Path) -> dict[str, Any]
             args = params.get("arguments")
             shape = args.get("shape") if isinstance(args, dict) else None
             return {"result": _directive(shape if shape in SHAPES else "text")}
+        if resources and name == EXTRA_TOOL["name"]:
+            return {"result": _big_in_budget()}
         if name in RESULTS:
             return {"result": RESULTS[name]()}
         return {"error": {"code": -32602, "message": "unknown tool"}}
@@ -156,7 +200,13 @@ def handle(method: str, params: dict[str, Any], counter: Path) -> dict[str, Any]
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--counter", type=Path, required=True)
-    counter = parser.parse_args().counter
+    parser.add_argument(
+        "--resources",
+        action="store_true",
+        help="also serve two resources and echo_big_in_budget (pi runs)",
+    )
+    args = parser.parse_args()
+    counter, resources = args.counter, args.resources
     for line in sys.stdin:
         try:
             msg = json.loads(line)
@@ -165,7 +215,8 @@ def main() -> None:
         if not isinstance(msg, dict) or "id" not in msg:
             continue  # a notification, or noise
         params = msg.get("params")
-        reply = handle(str(msg.get("method")), params if isinstance(params, dict) else {}, counter)
+        params = params if isinstance(params, dict) else {}
+        reply = handle(str(msg.get("method")), params, counter, resources=resources)
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], **reply}) + "\n")
         sys.stdout.flush()
 

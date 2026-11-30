@@ -1,6 +1,7 @@
 import socket
 import sys
 import threading
+from pathlib import Path
 
 from probe import markers
 from probe.sandbox import Sandbox
@@ -66,3 +67,38 @@ def test_markers_are_unique():
     values = [v for k, v in vars(markers).items() if k.isupper()]
     assert len(values) == len(set(values)) == 16
     assert all(v.startswith("CTXA-") for v in values)
+
+
+def test_default_profile_is_unchanged():
+    from probe.sandbox import MACOS_PROFILE, profile
+
+    assert profile() == MACOS_PROFILE
+
+
+def test_profile_refuses_a_path_it_cannot_quote(tmp_path):
+    import pytest
+
+    from probe.sandbox import profile
+
+    with pytest.raises(ValueError):
+        profile(hidden=(tmp_path / 'a"b',))
+    with pytest.raises(ValueError):
+        profile(readable=(Path("relative"),))
+
+
+@needs_network_denial
+def test_hidden_directory_cannot_be_read_or_written_except_readable_parts(tmp_path):
+    secret = (tmp_path / "secret").resolve()
+    (secret / "open").mkdir(parents=True)
+    (secret / "creds.json").write_text("x")
+    (secret / "open" / "code.txt").write_text("y")
+    plain = Sandbox(tmp_path / "box0")
+    # The same command can read the file when nothing is hidden: the check can see a read.
+    assert plain.run(["cat", str(secret / "creds.json")], cwd=tmp_path, timeout=10).exit == 0
+    box = Sandbox(tmp_path / "box", hidden=(secret,), readable=(secret / "open",))
+    assert box.run(["cat", str(secret / "creds.json")], cwd=tmp_path, timeout=10).exit != 0
+    assert box.run(["ls", str(secret)], cwd=tmp_path, timeout=10).exit != 0
+    assert box.run(["touch", str(secret / "new")], cwd=tmp_path, timeout=10).exit != 0
+    assert box.run(["cat", str(secret / "open" / "code.txt")], cwd=tmp_path, timeout=10).exit == 0
+    assert box.run(["touch", str(secret / "open" / "w")], cwd=tmp_path, timeout=10).exit != 0
+    assert not (secret / "new").exists() and not (secret / "open" / "w").exists()

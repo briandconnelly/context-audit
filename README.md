@@ -81,7 +81,7 @@ On-screen warnings have been confirmed in Claude Code's terminal with the defaul
 In pi the warning is for you only: it appears on screen in the interactive terminal and on standard error in print and JSON modes, and nothing is sent to the model.
 The pi extension watches the results of MCP tools, of pi's `codemode` tool, of `tool_search`, and of the MCP resource tools.
 With pi's default "codemode" exposure, MCP calls made inside a script are scanned too, but pi does not save their results, so `context-audit show` reports "evidence unavailable" for those findings unless the script passed the same text on to the model.
-pi support has no probe receipts yet, so its capabilities are reported as unverified.
+As in Claude Code, a pi capability is reported as shown only from a probe receipt for your pi version and this build; a fresh install has none, so every pi capability reads unverified.
 Use `context-audit status --codex` in Codex, `context-audit status` in Claude Code, or `context-audit status --pi` in pi to check what the hooks observed.
 
 ## Findings: high and review

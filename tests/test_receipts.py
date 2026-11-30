@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -75,8 +76,11 @@ def test_write_then_read_round_trips_and_file_is_owner_only(tmp_path):
         "not json",
         "[]",
         json.dumps({"receipts": [{"behaviour": "result-text"}]}),
-        json.dumps({"receipts": [{**receipt().__dict__, "behaviour": "made-up"}]}),
-        json.dumps({"receipts": [{**receipt().__dict__, "status": "unverified"}]}),
+        json.dumps({"receipts": [{**receipts._to_json(receipt()), "behaviour": "made-up"}]}),
+        json.dumps({"receipts": [{**receipts._to_json(receipt()), "status": "unverified"}]}),
+        json.dumps({"receipts": [{**receipts._to_json(receipt()), "host": "codex"}]}),
+        json.dumps({"receipts": [{**receipts._to_json(receipt()), "exposure": "direct"}]}),
+        json.dumps({"receipts": [{**receipts._to_json(receipt()), "host_version": 2}]}),
     ],
 )
 def test_malformed_receipts_are_ignored(tmp_path, content):
@@ -142,8 +146,11 @@ def test_build_digest_covers_the_runtime_files(tmp_path):
                     ignore=shutil.ignore_patterns("__pycache__"))  # fmt: skip
     shutil.copytree(repo / "hooks", copy / "hooks")
     shutil.copytree(repo / "bin", copy / "bin")
+    shutil.copytree(repo / "extensions", copy / "extensions")
+    shutil.copy(repo / "package.json", copy / "package.json")
     assert receipts.build_digest(copy) == receipts.build_digest()
-    for rel in ("context_audit/scan.py", "hooks/hooks.json", "bin/context-audit-hook"):
+    for rel in ("context_audit/scan.py", "hooks/hooks.json", "bin/context-audit-hook",
+                "extensions/context-audit.ts", "package.json"):  # fmt: skip
         path = copy / rel
         original = path.read_bytes()
         path.write_bytes(original + b"\n")
@@ -221,3 +228,182 @@ def test_installed_claude_version_parses_a_fake(tmp_path, monkeypatch):
 def test_installed_claude_version_is_none_when_missing(monkeypatch):
     monkeypatch.setenv("PATH", "/nonexistent")
     assert receipts.installed_claude_version() is None
+
+
+# --- hosts: pi receipts and legacy Claude Code receipts ------------------------------------
+
+
+def pi_receipt(behaviour="result-text", status="shown", version="1.7.0", pv="0.0.0",
+               frontend="json", exposure="direct", build=None) -> Receipt:  # fmt: skip
+    return Receipt(behaviour, status, version, pv, frontend, exposure,
+                   build or receipts.build_digest(), "pi")  # fmt: skip
+
+
+def test_a_legacy_receipt_without_a_host_reads_as_claude_code(tmp_path):
+    legacy = {"behaviour": "result-text", "status": "shown", "claude_version": "2.1.330",
+              "plugin_version": "0.0.0", "frontend": "headless",
+              "permission_mode": "pre-allowed", "build": receipts.build_digest()}  # fmt: skip
+    (tmp_path / "receipts.json").write_text(json.dumps({"receipts": [legacy]}))
+    assert read_receipts(tmp_path) == [receipt()]
+    assert by_name(capability(tmp_path, "2.1.330", "0.0.0"))["result-text"]["status"] == "shown"
+    assert {c["status"] for c in capability(tmp_path, "2.1.330", "0.0.0", host="pi")} == {
+        "unverified"
+    }
+    # A legacy receipt with a stray new key is neither shape.
+    (tmp_path / "receipts.json").write_text(json.dumps({"receipts": [{**legacy, "host": "pi"}]}))
+    assert read_receipts(tmp_path) == []
+
+
+def test_the_shipped_legacy_receipts_file_still_loads():
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "runs" / "final-wave-receipts"
+    if not (path / "receipts.json").is_file():
+        pytest.skip("no recorded receipts in this checkout")
+    got = read_receipts(path)
+    assert got and {r.host for r in got} == {"claude"}
+
+
+def test_new_receipts_are_written_with_their_host(tmp_path):
+    write_receipts(tmp_path, [receipt(), pi_receipt()])
+    items = json.loads((tmp_path / "receipts.json").read_text())["receipts"]
+    assert items[0]["host"] == "claude" and items[0]["permission_mode"] == "pre-allowed"
+    assert "exposure" not in items[0] and "claude_version" not in items[0]
+    assert items[1]["host"] == "pi" and items[1]["exposure"] == "direct"
+    assert items[1]["host_version"] == "1.7.0" and "permission_mode" not in items[1]
+    assert read_receipts(tmp_path) == [receipt(), pi_receipt()]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [pi_receipt("direct-message"), pi_receipt("notification"), pi_receipt(frontend="headless"),
+     pi_receipt(exposure="pre-allowed"), pi_receipt(exposure="none"),
+     receipt("owner-warning"), receipt(frontend="tui"), receipt(mode="direct"),
+     Receipt("result-text", "shown", "1", "0.0.0", "json", "direct", "x", "codex")],
+)  # fmt: skip
+def test_each_host_has_its_own_vocabulary(tmp_path, bad):
+    with pytest.raises(ValueError):
+        write_receipts(tmp_path, [bad])
+
+
+def test_pi_capability_matches_host_version_plugin_and_build(tmp_path):
+    from context_audit.report import PI_CAPABILITY_BEHAVIOURS
+
+    write_receipts(
+        tmp_path,
+        [pi_receipt(), pi_receipt("owner-warning", frontend="tui"),
+         pi_receipt("owner-warning", "not_shown", frontend="print"),
+         pi_receipt("error", version="1.6.1"), pi_receipt("resource-read", build="0" * 16),
+         pi_receipt("transcript-readback", pv="9.9.9"),
+         receipt("error", cv="1.7.0")],  # a Claude Code receipt never counts for pi
+    )  # fmt: skip
+    caps = capability(tmp_path, "1.7.0", "0.0.0", host="pi")
+    assert [c["behaviour"] for c in caps if c["status"] == "unverified"] == [
+        b for b in PI_CAPABILITY_BEHAVIOURS if b not in ("result-text", "owner-warning")
+    ]
+    assert all(set(c) == {"behaviour", "status", "frontend", "exposure"} for c in caps)
+    got = [(c["behaviour"], c["status"], c["frontend"], c["exposure"]) for c in caps
+           if c["status"] != "unverified"]  # fmt: skip
+    assert got == [
+        ("result-text", "shown", "json", "direct"),
+        ("owner-warning", "not_shown", "print", "direct"),
+        ("owner-warning", "shown", "tui", "direct"),
+    ]
+    assert {c["status"] for c in capability(tmp_path, None, "0.0.0", host="pi")} == {"unverified"}
+    assert {c["frontend"] for c in capability(tmp_path, None, "0.0.0", host="pi")} == {"none"}
+    # And a pi receipt never counts for Claude Code, even at the same version string.
+    assert by_name(capability(tmp_path, "1.7.0", "0.0.0"))["error"]["status"] == "shown"
+    assert by_name(capability(tmp_path, "1.7.0", "0.0.0"))["result-text"]["status"] == (
+        "unverified"
+    )
+
+
+def test_pi_capability_is_per_exposure(tmp_path):
+    write_receipts(
+        tmp_path,
+        [
+            pi_receipt(exposure="codemode"),
+            pi_receipt(exposure="deferred"),
+            pi_receipt("result-text", "inconclusive", exposure="direct"),
+        ],
+    )
+    caps = [c for c in capability(tmp_path, "1.7.0", "0.0.0", host="pi")
+            if c["behaviour"] == "result-text"]  # fmt: skip
+    assert [(c["exposure"], c["status"]) for c in caps] == [
+        ("codemode", "shown"), ("deferred", "shown"), ("direct", "inconclusive"),
+    ]  # fmt: skip
+
+
+def test_build_digest_in_a_wheel_layout_matches_the_plugin_directory(tmp_path):
+    import shutil
+    import tomllib
+    from pathlib import Path
+
+    repo = Path(receipts.__file__).resolve().parent.parent
+    wheel = tmp_path / "site"
+    shutil.copytree(repo / "context_audit", wheel / "context_audit",
+                    ignore=shutil.ignore_patterns("__pycache__", "_runtime"))  # fmt: skip
+    with (repo / "pyproject.toml").open("rb") as f:
+        meta = tomllib.load(f)
+    # Lay the wheel out as pyproject.toml's force-include table does.
+    for src, dst in meta["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"].items():
+        (wheel / dst).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(repo / src, wheel / dst)
+    assert not (wheel / "hooks").exists()
+    assert receipts.build_digest(wheel) == receipts.build_digest(repo)
+    # The pi files are part of it: a wheel without them has another digest.
+    (wheel / "context_audit" / "_runtime" / "extensions" / "context-audit.ts").unlink()
+    assert receipts.build_digest(wheel) != receipts.build_digest(repo)
+
+
+@pytest.mark.parametrize(
+    "stdout,expected",
+    [("1.7.0\n", "1.7.0"), ("1.7.0 (Claude Code)", None), ("", None), ("v1.7.0", None),
+     ("1.7.0\x1b[0m", None)],
+)  # fmt: skip
+def test_parse_pi_version(stdout, expected):
+    assert receipts.parse_pi_version(stdout) == expected
+
+
+def test_installed_pi_version_is_bounded(tmp_path, monkeypatch):
+    import time
+
+    fake = tmp_path / "pi"
+    monkeypatch.setenv("PATH", str(tmp_path) + ":/usr/bin:/bin")
+    fake.write_text("#!/bin/sh\necho 1.7.0\necho noise >&2\n")
+    fake.chmod(0o755)
+    assert receipts.installed_pi_version() == "1.7.0"
+    fake.write_text("#!/bin/sh\nprintf '1.7.0'\nyes x | head -c 100000\n")
+    assert receipts.installed_pi_version() is None
+    fake.write_text("#!/bin/sh\necho 1.7.0\nexit 3\n")
+    assert receipts.installed_pi_version() is None
+    fake.write_text("#!/bin/sh\nexec sleep 30\n")
+    start = time.monotonic()
+    assert receipts.installed_pi_version() is None
+    assert time.monotonic() - start < 5
+    monkeypatch.setenv("PATH", "/nonexistent")
+    assert receipts.installed_pi_version() is None
+
+
+def test_installed_pi_version_runs_in_a_neutral_directory_and_environment(tmp_path, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    seen = tmp_path / "seen"
+    fake = bindir / "pi"
+    fake.write_text(f"#!/bin/sh\n{{ pwd; env; }} > {seen}\necho 1.7.0\n")
+    fake.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
+    monkeypatch.setenv("CTXA_SECRET_TOKEN", "do-not-pass")
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "real-agent"))
+    assert receipts.installed_pi_version() == "1.7.0"
+    lines = seen.read_text().splitlines()
+    cwd, env = Path(lines[0]).resolve(), dict(x.split("=", 1) for x in lines[1:] if "=" in x)
+    assert cwd != work.resolve() and not cwd.exists()  # a temporary directory, removed after
+    assert "CTXA_SECRET_TOKEN" not in env
+    assert env["HOME"] != str(Path.home()) and env["PI_CODING_AGENT_DIR"] != str(
+        tmp_path / "real-agent"
+    )
+    assert env["PI_OFFLINE"] == "1"

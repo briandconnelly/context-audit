@@ -225,3 +225,16 @@ def test_codex_marketplace_and_manifest_reference_packaged_hooks():
                 ],
             }
         ]
+
+
+def test_the_sdist_carries_every_wheel_force_include_source():
+    import tomllib
+    from pathlib import Path
+
+    data = tomllib.loads((Path(__file__).resolve().parent.parent / "pyproject.toml").read_text())
+    targets = data["tool"]["hatch"]["build"]["targets"]
+    sources = set(targets["wheel"]["force-include"])
+    included = targets["sdist"]["only-include"]
+    missing = [s for s in sources if not any(s == i or s.startswith(i.rstrip("/") + "/")
+                                             for i in included)]  # fmt: skip
+    assert not missing, missing

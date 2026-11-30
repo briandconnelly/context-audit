@@ -69,7 +69,12 @@ def test_receipts_run_routing_first_and_write_into_the_state_directory(tmp_path,
     assert cli.main(argv) == 0
     assert ran == ["routing", "pkg-error-baseline", "pkg-error"]
     (got,) = read_receipts(home)
-    assert (got.behaviour, got.status, got.claude_version) == ("error", "not_shown", "0.0.0")
+    assert (got.behaviour, got.status, got.host_version, got.host) == (
+        "error",
+        "not_shown",
+        "0.0.0",
+        "claude",
+    )
     argv = ["--only", "pkg-result-text", "--receipts", "--out", str(tmp_path / "runs2")]
     assert cli.main(argv) == 0
     assert sorted(r.behaviour for r in read_receipts(home)) == ["error", "result-text"]

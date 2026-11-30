@@ -53,7 +53,7 @@ uv run python -m evaluation.gates
 
 The gates run every corpus set through its entry point and score it.
 The held-out gates report `not measured`, and the run fails, when `evaluation/heldout/` files are absent.
-The "seeded warning investigated end to end" gate needs a probe receipt for the current build: any change to `context_audit/*.py`, `hooks/hooks.json`, or `bin/*` changes the build digest.
+The "seeded warning investigated end to end" gate needs a probe receipt for the current build: any change to `context_audit/*.py`, `hooks/hooks.json`, `bin/*`, `package.json`, or `extensions/*.ts` changes the build digest.
 To refresh it, write receipts to a state directory and point the gates at them:
 
 ```sh
@@ -85,7 +85,7 @@ A missing, stale, or failing record stops the publish; the change still lands on
 | `evaluation/` | The labelled corpus, the release gates, and experiments. See [evaluation/README.md](evaluation/README.md). |
 | `.codex-plugin/`, `.agents/plugins/` | Codex plugin manifest and repository marketplace. |
 | `hooks/codex.json` | Codex hook registration for the shared runtime. |
-| `probe/` | A development tool that runs the real `claude` against fixtures to learn what hooks see. |
+| `probe/` | A development tool that runs the real `claude` or `pi` against fixtures to learn what hooks and the extension see. |
 | `docs/research/` | Measurements, probe observations, and rulings. |
 | `tests/` | The test suite. |
 
@@ -118,7 +118,7 @@ CODEX_HOME="$codex_test_home" codex plugin marketplace add .
 CODEX_HOME="$codex_test_home" codex plugin add context-audit@context-audit
 ```
 
-The test suite exercises Codex hook payloads and rollout lookup with synthetic data. The probe below measures Claude Code only.
+The test suite exercises Codex hook payloads and rollout lookup with synthetic data. The probe below measures Claude Code and pi, not Codex.
 
 ## The probe
 
@@ -135,6 +135,20 @@ It spends no model quota: a local stand-in answers in place of the model endpoin
 Each run uses a disposable profile, a temporary working directory outside your home, and a macOS sandbox that blocks outbound network traffic except loopback.
 It needs macOS with `sandbox-exec`, and stops rather than run without it.
 Raw evidence for each run is under `runs/`, which is not committed.
+
+### pi
+
+```sh
+uv run python -m probe --host pi                          # every pi scenario
+uv run python -m probe --host pi --only pi-error          # one; routing always runs first
+CONTEXT_AUDIT_HOME=<state dir> uv run python -m probe --host pi --receipts
+```
+
+`--host pi` runs the installed `pi` in the same sandbox, against the same stand-in (configured as a provider in `models.json`).
+It builds the release tree with `scripts/build-release-tree.py` and installs it with `pi install` into a fresh agent directory for each run, so the scenarios exercise the extension and hook as users get them; each run also has its own `CONTEXT_AUDIT_HOME`.
+The sandbox also hides the real `~/.pi/agent` (settings, sessions, credentials), leaving readable only the `install/` and `bin/` directories pi runs from. Before pi first runs, `pi-isolation` checks this by listing directories only (it never opens a file there); then `pi-routing` checks that every request went to the stand-in. Nothing else runs unless both are shown.
+Every other scenario has a baseline run first: a benign tool for the scan scenarios (its result must be scanned, and it may leave review findings only, which pi's own text can cause), the same directive with no package installed for the warning scenarios, and the same run on the normal `PATH` for the no-Python scenario. A baseline that is not clean makes its scenario inconclusive.
+pi receipts are written beside Claude Code receipts, each naming its host, pi version, frontend (`tui`, `rpc`, `print`, `json`) and MCP exposure (`codemode`, `deferred`, `direct`).
 
 ## Commits
 

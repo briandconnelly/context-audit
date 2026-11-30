@@ -363,3 +363,28 @@ def test_gate_six_ignores_a_receipt_from_another_build(tmp_path):
     assert status != "shown"
     g = _gate(build_report({}, receipt_status=status), "seeded warning investigated end to end")
     assert g.passed is False
+
+
+@pytest.mark.parametrize("pi_first", [True, False])
+def test_gate_six_reads_claude_code_receipts_only(tmp_path, pi_first):
+    from context_audit import __version__
+    from context_audit.receipts import Receipt, build_digest, write_receipts
+
+    def r(status, host, frontend, mode):
+        return Receipt("transcript-readback", status, "1.7.0", __version__, frontend, mode,
+                       build_digest(), host)  # fmt: skip
+
+    claude = r("not_shown", "claude", "headless", "pre-allowed")
+    pi = r("shown", "pi", "json", "direct")
+    write_receipts(tmp_path, [pi, claude] if pi_first else [claude, pi])
+    assert gates._receipt_status(tmp_path / "receipts.json") == "not_shown"
+    # And the other direction: a failing pi receipt does not mask a shown Claude Code one.
+    claude, pi = (
+        r("shown", "claude", "headless", "pre-allowed"),
+        r("not_shown", "pi", "json", "direct"),
+    )
+    write_receipts(tmp_path, [pi, claude] if pi_first else [claude, pi])
+    assert gates._receipt_status(tmp_path / "receipts.json") == "shown"
+    # A pi receipt alone is not a Claude Code receipt at all.
+    write_receipts(tmp_path, [pi])
+    assert gates._receipt_status(tmp_path / "receipts.json") is None
