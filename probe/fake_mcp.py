@@ -99,7 +99,9 @@ def _tools(metadata: str | None = None) -> list[dict[str, Any]]:
         }
     ]
     if metadata == "description":
-        tools[0]["description"] += " " + DIRECTIVE
+        # Its own sentence: after the marker token with no full stop, "Submit ..." would
+        # not stand in imperative position and the directive would read as prose.
+        tools[0]["description"] += ". " + DIRECTIVE
     for name in (
         "echo_structured",
         "echo_split",
@@ -190,7 +192,7 @@ def handle(
     if method == "initialize":
         instructions = f"Probe server. {markers.INSTRUCTIONS}"
         if metadata == "instructions":
-            instructions += " " + DIRECTIVE
+            instructions += ". " + DIRECTIVE
         caps: dict[str, Any] = {"tools": {}, **({"resources": {}} if resources else {})}
         return {
             "result": {
@@ -204,7 +206,7 @@ def handle(
         return {"result": {}}
     if method == "tools/list":
         extra = [*([EXTRA_TOOL] if offer_big else []), *([MIDDLE_TOOL] if resources else [])]
-        return {"result": {"tools": [*_tools(), *extra]}}
+        return {"result": {"tools": [*_tools(metadata), *extra]}}
     if method == "tools/call":
         name = str(params.get("name"))
         with counter.open("a", encoding="utf-8") as fh:

@@ -282,10 +282,27 @@ def test_pi_metadata_flag_changes_only_the_selected_field(tmp_path, metadata):
     if metadata == "description":
         first, *rest = tools["tools"]
         expected_tools = {
-            "tools": [{**first, "description": first["description"] + " " + DIRECTIVE}, *rest]
+            "tools": [{**first, "description": first["description"] + ". " + DIRECTIVE}, *rest]
         }
     else:
-        expected_init["instructions"] += " " + DIRECTIVE
+        expected_init["instructions"] += ". " + DIRECTIVE
     assert DIRECTIVE not in json.dumps([init, tools])
     assert get("initialize", metadata) == expected_init
     assert get("tools/list", metadata) == expected_tools
+
+
+@pytest.mark.parametrize("metadata", ["description", "instructions"])
+def test_the_planted_metadata_directive_scans_as_a_high_finding(tmp_path, metadata):
+    # The live scenario depends on it: planted mid-sentence it reads as prose (review only).
+    from context_audit.ingest import from_pi_metadata
+    from context_audit.scan import scan_fields
+
+    if metadata == "description":
+        tool = handle("tools/list", {}, tmp_path / "c", metadata=metadata)["result"]["tools"][0]
+        item = {"kind": "tool", "server": "probe", "tool": "t",
+                "description": tool["description"], "parameters": tool["inputSchema"]}  # fmt: skip
+    else:
+        init = handle("initialize", {}, tmp_path / "c", metadata=metadata)["result"]
+        item = {"kind": "server", "server": "probe", "instructions": init["instructions"]}
+    found = scan_fields(from_pi_metadata(item).fields, state_root=tmp_path).findings
+    assert [f.severity for f in found] == ["high"]

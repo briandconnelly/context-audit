@@ -408,13 +408,16 @@ def from_pi_metadata(item: dict, budget: Budget = _DEFAULT_BUDGET) -> Ingested:
         return Ingested([], "not_scanned", "undecodable", "", "", False)
     if item.get("omitted") is True:
         return Ingested([], "not_scanned", "oversized-event", "", "", False)
-    c = _Collector(source_id_for("", server), "tool_metadata", budget)
+    # The surfaces the rules already define for this text (`text.SURFACES`).
+    surface = "tool_description" if kind == "tool" else "server_instructions"
+    c = _Collector(source_id_for("", server), surface, budget)
     key = "description" if kind == "tool" else "instructions"
     value = item.get(key)
     if isinstance(value, str):
         c.add(c.source_id, f"{kind}.{key}", value, 0)
     params = item.get("parameters")
     if kind == "tool" and isinstance(params, dict):
+        c.surface = "param_description"
         c._walk(_Schema(params), "tool.parameters", 0)
     return Ingested(c.fields, "partial" if c.reason else "complete", c.reason, "", "", False)
 
