@@ -162,6 +162,11 @@ def _from_json(item: object) -> Receipt | None:
     return r if _valid(r) else None
 
 
+def receipt_from_json(item: object) -> Receipt | None:
+    """One receipts.json record as a validated Receipt, or None when it is not one."""
+    return _from_json(item)
+
+
 def write_receipts(root: Path, receipts: list[Receipt]) -> None:
     """Replace root/receipts.json, owner-only."""
     bad = [r for r in receipts if not _valid(r)]
