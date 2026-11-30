@@ -169,10 +169,18 @@ def test_no_python_checks(tmp_path):
     twice = evidence(tmp_path / "b", stderr=(pi.NO_PYTHON + "\n") * 2, **kw)
     assert pi.check_no_python(twice)[0] == "not_shown"
     assert pi.check_no_python(evidence(tmp_path / "c", **kw))[0] == "not_shown"
-    scanned = evidence(tmp_path / "d", counters={"results_delivered": 1}, **kw)
-    assert pi.check_python_found(scanned)[0] == "shown"
-    notice = evidence(tmp_path / "e", stderr=pi.NO_PYTHON, counters={"results_delivered": 1}, **kw)
+    both = {"results_delivered": 2, "fully_scanned": 2}
+    assert pi.check_python_found(evidence(tmp_path / "d", counters=both, **kw))[0] == "shown"
+    notice = evidence(tmp_path / "e", stderr=pi.NO_PYTHON, counters=both, **kw)
     assert pi.check_python_found(notice)[0] == "not_shown"
+    # Delivery is not scanning: a result that reached the hook and was not scanned, or one
+    # that never reached it, is no control for the no-Python run.
+    gap = {"results_delivered": 2, "fully_scanned": 1, "not_scanned": 1}
+    assert pi.check_python_found(evidence(tmp_path / "f", counters=gap, **kw))[0] == "not_shown"
+    one = {"results_delivered": 1, "fully_scanned": 1}
+    assert pi.check_python_found(evidence(tmp_path / "g", counters=one, **kw))[0] == "not_shown"
+    lone = evidence(tmp_path / "h", counters=both, calls=["echo_directive"])
+    assert pi.check_python_found(lone)[0] == "inconclusive"
 
 
 def test_routing_refuses_other_credentials_and_paths(tmp_path):
@@ -364,3 +372,23 @@ def test_the_large_in_budget_baseline_is_a_benign_result_inside_the_budget():
     assert s.baseline is not None and s.baseline.resources
     (call,) = s.baseline.script[0].tool_calls
     assert call.name == "mcp__probe__echo_big_in_budget"
+
+
+def test_the_deferred_baseline_needs_both_results_delivered_and_scanned(tmp_path):
+    # Deferred exposure delivers a tool_search result and then the tool's own.
+    check = pi.clean_check("echo_text", results=2)
+    both = {"results_delivered": 2, "fully_scanned": 2}
+    assert check(evidence(tmp_path / "a", calls=["echo_text"], counters=both))[0] == "shown"
+    only_search = {"results_delivered": 1, "fully_scanned": 1}
+    got = check(evidence(tmp_path / "b", calls=["echo_text"], counters=only_search))
+    assert got[0] == "not_shown", got
+    # And a direct baseline that somehow delivered two results is not the expected control.
+    direct = pi.clean_check("echo_text")
+    assert direct(evidence(tmp_path / "c", calls=["echo_text"], counters=both))[0] == "not_shown"
+    by_name = {s.name: s for s in pi.scenarios(tmp_path)}
+    deferred = by_name["pi-result-text-deferred"].baseline
+    assert deferred is not None
+    assert (
+        deferred.check(evidence(tmp_path / "d", calls=["echo_text"], counters=only_search))[0]
+        == "not_shown"
+    )
