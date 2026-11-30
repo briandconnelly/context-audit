@@ -67,6 +67,33 @@ def test_pi_show(tmp_path, monkeypatch, capsys, case, expected):
         assert output == f"evidence unavailable: {expected}\n"
 
 
+def test_pi_show_falls_back_to_delivered_evidence(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "state"
+    transcript = tmp_path / "session.jsonl"
+    later_transcript = tmp_path / "later-session.jsonl"
+    delivered = pi_event(CANARY, transcript_path=str(transcript))
+    raw_only = pi_event(
+        transcript_path=str(later_transcript),
+        session_id="other-session",
+        tool_use_id="toolu_2",
+        envelope={"content": delivered["content"]},
+    )
+    transcript.write_text(json.dumps(saved_result(delivered)) + "\n")
+    later_transcript.write_text(json.dumps(saved_result(raw_only)) + "\n")
+    run(home, delivered)
+    run(home, raw_only)
+    first, second = events(home)
+    assert (first["view"], second["view"]) == ("delivered", "raw")
+    assert first["finding_id"] == second["finding_id"]
+
+    monkeypatch.setenv("CONTEXT_AUDIT_HOME", str(home))
+    monkeypatch.setattr(cli, "_is_terminal", lambda: True)
+    assert cli.main(["show", "--pi", second["finding_id"]]) == cli.EXIT_OK
+    output = capsys.readouterr().out
+    assert "tool result toolu_1 " in output
+    assert CANARY in output.replace(">>>", "").replace("<<<", "")
+
+
 @pytest.mark.parametrize("case", ["match", "session", "digest", "malformed", "missing-result"])
 def test_pi_show_nested_uses_matching_outer_evidence(tmp_path, monkeypatch, capsys, case):
     home = tmp_path / "state"

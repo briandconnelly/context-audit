@@ -60,6 +60,7 @@ from context_audit.text import Field  # noqa: E402
 EXIT_OK, EXIT_HIGH, EXIT_USAGE, EXIT_SELFTEST, EXIT_UNAVAILABLE, EXIT_STATE = 0, 1, 2, 3, 4, 5
 CONTEXT = 80
 TRANSCRIPT_MAX_BYTES = 512 * 1024 * 1024
+SHOW_MAX_RECORDS = 20
 
 
 NOT_A_TERMINAL = (
@@ -654,20 +655,22 @@ def cmd_show(args: argparse.Namespace) -> int:
     root = _open_state()
     records, _ = split_records(state.read_events(root))
     matches = [e for e in records if e.get("finding_id") == fid]
-    try:
-        if not matches:
-            raise _Unavailable("no finding with this ID is on record")
-        record = matches[-1]
-        if record.get("event") == "scan":
-            _show_static(record, fid, args, root)
-        elif record.get("event") in TOOL_SURFACES:
-            _show_tool(record, fid, root, records)
+    reason = "no finding with this ID is on record"
+    for attempt, record in enumerate(reversed(matches[-SHOW_MAX_RECORDS:])):
+        try:
+            if record.get("event") == "scan":
+                _show_static(record, fid, args, root)
+            elif record.get("event") in TOOL_SURFACES:
+                _show_tool(record, fid, root, records)
+            else:
+                raise _Unavailable("the record is of an unknown kind")
+        except _Unavailable as e:
+            if attempt == 0:
+                reason = str(e)
         else:
-            raise _Unavailable("the record is of an unknown kind")
-    except _Unavailable as e:
-        print(f"evidence unavailable: {e}")
-        return EXIT_UNAVAILABLE
-    return EXIT_OK
+            return EXIT_OK
+    print(f"evidence unavailable: {reason}")
+    return EXIT_UNAVAILABLE
 
 
 # --- entry point -------------------------------------------------------------------------

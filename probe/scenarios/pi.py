@@ -9,9 +9,9 @@ Before any of them, `isolation_preflight` must show the sandbox hides the real a
 then `pi-routing` (no baseline) must show pi talks to the stub alone. Every other scenario has a
 baseline, run first. A scan scenario's baseline calls a benign tool with
 the package installed and must have its result scanned as expected, leave no finding but
-review findings (pi adds text of its own that can read as one; the count is in the reason),
-and show nothing. The owner-warning scenarios'
-baseline runs the same directive with no package installed and must show no warning, so a
+review findings (for example, from an MCP tool description quoted by tool_search), and show
+nothing. The reason includes the review count. The owner-warning scenarios' baseline runs
+the same directive with no package installed and must show no warning, so a
 warning seen in the scenario is the package's. The no-Python scenario's baseline is the
 same run on the normal PATH, which must scan and show no notice. When the baseline is not
 "shown", the scenario is inconclusive (`apply_baseline`).
@@ -304,10 +304,9 @@ def clean_check(
     recorded for it), no finding
     other than review findings, and nothing from context-audit shown to the owner.
 
-    Review findings are counted in the reason but do not fail the baseline: pi adds text of
-    its own to some results (tool_search's listing, a cut result's note) that the scanner can
-    read as a lone directive, which is a review finding and is never shown to the owner. The
-    scenarios' claims are about high findings and the warning."""
+    Review findings are counted in the reason but do not fail the baseline. The scanner can
+    flag a lone directive in a server's tool description quoted by tool_search or in pi's
+    note on a cut result. The scenarios' claims are about high findings and the warning."""
 
     def check(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
         if tool not in ev.calls:
