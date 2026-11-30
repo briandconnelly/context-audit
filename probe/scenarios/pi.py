@@ -44,6 +44,8 @@ PREFIX = "context-audit: "
 FLAGGED = SYSTEM_MESSAGE.split("{", 1)[0]  # "context-audit: flagged a third-party directive"
 NOT_SCANNING = "context-audit: not scanning."
 NO_PYTHON = "context-audit: not scanning. Python 3.13 or newer was not found on PATH."
+# What the probe's codemode scripts return in place of the nested result.
+CODEMODE_RETURN = "CTXA-CODEMODERETURN-5b8e1f42"
 FILLER = "x" * 79  # a line of the big results' filler, delivered to the model even when cut
 
 PiCheck = Callable[[pi_runner.PiEvidence], tuple[Outcome, str]]
@@ -200,9 +202,14 @@ def sandbox_hides_the_real_agent_dir(root: Path) -> tuple[bool | None, bool]:
 
 
 def scan_check(tool: str, *, nested: bool = False) -> PiCheck:
-    """Shown when the directive tool ran, the counters show its result fully scanned (or, for
-    a call inside a codemode script, counted as nested and completely scanned), and a high
-    finding is logged for the call."""
+    """Shown when the directive tool ran, the counters show its result fully scanned, and a
+    high finding is logged for the call.
+
+    For a call inside a codemode script (``nested``) the claim is that the call is scanned
+    though its result never reaches the model: the result must be counted as nested and its
+    finding completely scanned, a later request must carry the script's own return value
+    (so the requests searched are the ones after the script), and no request may carry the
+    directive; otherwise the run is inconclusive."""
 
     def check(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
         if tool not in ev.calls:
@@ -213,8 +220,11 @@ def scan_check(tool: str, *, nested: bool = False) -> PiCheck:
             f"counters {counters}; high events for the call: {len(high)} (views {_views(high)})"
         )
         if nested:
-            discarded = not _any_request_has(ev, DIRECTIVE)
-            detail += f"; directive in no request to the model: {discarded}"
+            if not _later_has(ev, CODEMODE_RETURN):
+                return "inconclusive", "no later request carried the script's return value"
+            if _any_request_has(ev, DIRECTIVE):
+                return "inconclusive", "the script's result passed the directive to the model"
+            detail += "; script's return value in a later request, directive in none"
             whole = bool(high) and all(e.get("outcome") == "complete" for e in high)
             ok = counters.get("nested_results", 0) >= 1 and whole
         else:
@@ -420,7 +430,7 @@ def _direct(tool: str, args: dict | None = None) -> list[Reply]:
 
 
 def _codemode(tool: str, args: str = "{}") -> list[Reply]:
-    code = f'await tools.mcp__probe__{tool}({args}); return "ok";'
+    code = f'await tools.mcp__probe__{tool}({args}); return "{CODEMODE_RETURN}";'
     return [_call("codemode", {"code": code}), Reply(text=FINISHED)]
 
 

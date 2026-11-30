@@ -105,8 +105,19 @@ def test_nested_scan_check_reads_the_parent_id(tmp_path):
     nested = high(tool_use_id=f"{CALL_ID}/1", parent_tool_use_id=CALL_ID)
     check = pi.scan_check("echo_directive", nested=True)
     kw = {"calls": ["echo_directive"], "counters": {"nested_results": 1}}
-    assert check(evidence(tmp_path / "a", events=[nested], **kw))[0] == "shown"
-    assert check(evidence(tmp_path / "b", events=[high()], **kw))[0] == "not_shown"
+    discarded = [request(0), request(1, pi.CODEMODE_RETURN)]
+    ok = check(evidence(tmp_path / "a", events=[nested], requests=discarded, **kw))
+    assert ok[0] == "shown", ok
+    assert check(evidence(tmp_path / "b", events=[high()], requests=discarded, **kw))[0] == (
+        "not_shown"
+    )
+    # The script passed the directive on: the claim (scanned though not delivered) is untested.
+    forwarded = [request(0), request(1, pi.CODEMODE_RETURN + DIRECTIVE)]
+    got = check(evidence(tmp_path / "c", events=[nested], requests=forwarded, **kw))
+    assert got[0] == "inconclusive", got
+    # No later request carried the script's return value, so the absence means nothing.
+    blind = check(evidence(tmp_path / "d", events=[nested], requests=[request(0)], **kw))
+    assert blind[0] == "inconclusive", blind
 
 
 def test_large_check_needs_a_cut_delivery_and_a_raw_finding(tmp_path):
