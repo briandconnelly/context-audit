@@ -146,8 +146,8 @@ CONTEXT_AUDIT_HOME=<state dir> uv run python -m probe --host pi --receipts
 
 `--host pi` runs the installed `pi` in the same sandbox, against the same stand-in (configured as a provider in `models.json`).
 It builds the release tree with `scripts/build-release-tree.py` and installs it with `pi install` into a fresh agent directory for each run, so the scenarios exercise the extension and hook as users get them; each run also has its own `CONTEXT_AUDIT_HOME`.
-The sandbox also hides the real `~/.pi/agent` (settings, sessions, credentials), leaving readable only the `install/` and `bin/` directories pi runs from; the `pi-routing` scenario checks this and that every request went to the stand-in, and nothing else runs unless it is shown.
-Every scenario has a baseline run first: a benign tool for the scan scenarios, and the same directive with no package installed for the warning scenarios. A baseline that is not clean makes its scenario inconclusive.
+The sandbox also hides the real `~/.pi/agent` (settings, sessions, credentials), leaving readable only the `install/` and `bin/` directories pi runs from. Before pi first runs, `pi-isolation` checks this by listing directories only (it never opens a file there); then `pi-routing` checks that every request went to the stand-in. Nothing else runs unless both are shown.
+Every other scenario has a baseline run first: a benign tool for the scan scenarios (its result must be scanned, and it may leave review findings only, which pi's own text can cause), the same directive with no package installed for the warning scenarios, and the same run on the normal `PATH` for the no-Python scenario. A baseline that is not clean makes its scenario inconclusive.
 pi receipts are written beside Claude Code receipts, each naming its host, pi version, frontend (`tui`, `rpc`, `print`, `json`) and MCP exposure (`codemode`, `deferred`, `direct`).
 
 ## Commits
