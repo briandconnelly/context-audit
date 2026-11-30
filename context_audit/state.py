@@ -27,7 +27,9 @@ COUNTER_NAMES = (
     "partly_scanned",
     "not_scanned",
     "nested_results",
+    "metadata_items",
 )
+PI_COUNTERS = frozenset({"nested_results", "metadata_items"})
 HOSTS = ("claude", "codex", "pi")
 EVENTS_CAP_BYTES = 5 * 1024 * 1024
 DIGEST_LEN = 16
@@ -197,7 +199,7 @@ def _bump(root: Path, host: str | None, counts: Mapping[str, int]) -> None:
     totals, by_host = _read_counter_data(root)
     for name, n in counts.items():
         totals[name] = totals.get(name, 0) + n
-        if host is not None and (host == "pi" or name != "nested_results"):
+        if host is not None and (host == "pi" or name not in PI_COUNTERS):
             scoped = by_host.setdefault(host, {})
             scoped[name] = scoped.get(name, 0) + n
     data = {**totals, "by_host": by_host}
@@ -215,7 +217,7 @@ def bump(root: Path, *, host: str | None = None, **counts: int) -> None:
 
 
 def record_result(root: Path, records: list[dict], *, host: str | None, **counts: int) -> set[str]:
-    """Append a result's records and then update its counters under one writer lock.
+    """Append observation records and then update their counters under one writer lock.
 
     This is not atomic against process termination: a kill during the append may leave
     partial records, and a kill after the append may leave records without their count.
@@ -279,14 +281,14 @@ def read_events_counted(root: Path) -> tuple[list[dict], int]:
     return events, rejected
 
 
-def _counter_values(data: object, *, nested: bool = True) -> dict[str, int]:
+def _counter_values(data: object, *, pi: bool) -> dict[str, int]:
     if not isinstance(data, dict):
         return {}
     return {
         name: value
         for name, value in data.items()
         if name in COUNTER_NAMES
-        and (nested or name != "nested_results")
+        and (pi or name not in PI_COUNTERS)
         and isinstance(value, int)
         and not isinstance(value, bool)
         and value >= 0
@@ -304,7 +306,7 @@ def _read_counter_data(root: Path) -> tuple[dict[str, int], dict[str, dict[str, 
         return {}, {}
     scoped = data.get("by_host")
     by_host = {
-        host: _counter_values(scoped[host], nested=host == "pi")
+        host: _counter_values(scoped[host], pi=host == "pi")
         for host in HOSTS
         if isinstance(scoped, dict) and host in scoped and isinstance(scoped[host], dict)
     }
