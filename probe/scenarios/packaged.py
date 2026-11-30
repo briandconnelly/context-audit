@@ -3,8 +3,8 @@
 Each scenario loads this repository with ``--plugin-dir``, so the hook is reached through
 ``hooks/hooks.json`` and ``bin/context-audit-hook``, and writes to a state directory inside the
 run directory. The recording hook runs alongside as an observer only. Each scenario has a
-baseline, the same run with a benign tool, which must leave no finding, no owner message and no
-model note; when it does not, the scenario is inconclusive.
+baseline with a benign tool whose result must be scanned as expected and leave no finding,
+owner message, model note or notification. A failed baseline makes the scenario inconclusive.
 """
 
 from __future__ import annotations
@@ -129,20 +129,19 @@ def result_check(*, oversized: bool = False) -> Check:
     return check
 
 
-def clean_check(tool: str, *, partial: bool = False) -> Check:
-    """The baseline: a benign tool ran, the packaged hook ran, and nothing was flagged.
+def clean_check(tool: str, *, partial: bool = False, results: int = 1) -> Check:
+    """Require the expected number of fully scanned results, or one partly scanned result
+    with ``partial``, and no warnings or findings."""
 
-    With ``partial``, the result must also be counted as partly scanned."""
+    expected = 1 if partial else results
+    scan_counter = "partly_scanned" if partial else "fully_scanned"
+    scan_outcome = scan_counter.replace("_", " ")
 
     def check(ev: Evidence) -> tuple[Outcome, str]:
         if tool not in ev.calls:
             return "inconclusive", f"the benign tool {tool} never ran; calls: {ev.calls}"
         counters = _counters(ev)
-        if counters.get("results_delivered", 0) == 0:
-            return "inconclusive", f"the packaged hook recorded no result; counters {counters}"
         problems = []
-        if partial and counters.get("partly_scanned", 0) != 1:
-            problems.append("the result was not counted as partly scanned")
         if _findings(ev):
             problems.append(f"{len(_findings(ev))} finding(s) logged")
         if checks.any_request_has(ev, NOTE_PREFIX):
@@ -151,9 +150,23 @@ def clean_check(tool: str, *, partial: bool = False) -> Check:
             problems.append("an owner message was shown")
         if NOTIFY_START in ev.raw:
             problems.append("a notification was emitted")
+        # A warning signal on a benign result is the stronger verdict, whatever the scan count.
         if problems:
-            return "not_shown", f"benign {tool}: " + "; ".join(problems)
-        return "shown", f"benign {tool}: no finding, message, note or notification; {counters}"
+            return "not_shown", f"benign {tool}: " + "; ".join(problems) + f"; counters {counters}"
+        if (
+            counters.get("results_delivered", 0) != expected
+            or counters.get(scan_counter, 0) != expected
+        ):
+            return (
+                "inconclusive",
+                f"benign {tool}: expected {expected} result(s) delivered and {scan_outcome}; "
+                f"counters {counters}",
+            )
+        return (
+            "shown",
+            f"benign {tool}: {expected} result(s) delivered and {scan_outcome}; "
+            f"no finding, message, note or notification; counters {counters}",
+        )
 
     return check
 
@@ -340,6 +353,7 @@ def _scenario(
     hooks: Iterable[HookSpec] = OBSERVE,
     after=None,
     baseline_check: Check | None = None,
+    baseline_big_in_budget: bool = False,
 ) -> Scenario:
     base = Scenario(
         name,
@@ -361,6 +375,7 @@ def _scenario(
         script=_script(_call(benign)),
         check=baseline_check or clean_check(benign),
         after=None,
+        big_in_budget=baseline_big_in_budget,
     )
     return dataclasses.replace(base, baseline=baseline)
 
@@ -394,7 +409,8 @@ PACKAGED: list[Scenario] = [
         RESULT_CLAIM,
         _call("echo_directive", {"shape": "big"}),
         result_check(oversized=True),
-        "echo_big",
+        "echo_big_in_budget",
+        baseline_big_in_budget=True,
     ),
     _scenario(
         "pkg-result-over-budget",

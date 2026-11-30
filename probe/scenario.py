@@ -66,6 +66,8 @@ class Scenario:
     baseline: Scenario | None = None
     # Called with the evidence after the run and before the check, to gather more of it.
     after: Callable[[Evidence], None] | None = None
+    # Offer the fake server's extra echo_big_in_budget tool for this run.
+    big_in_budget: bool = False
 
 
 @dataclass(frozen=True)
