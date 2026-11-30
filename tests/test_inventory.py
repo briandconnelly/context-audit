@@ -840,6 +840,86 @@ def test_pi_package_symlink_escape_is_skipped(tmp_path, monkeypatch):
     assert skipped(sources) == {"skills": "symlink-escape"}
 
 
+def test_pi_package_dir_symlink_to_a_sibling_is_not_followed(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    pkg = project / ".pi" / "npm" / "node_modules" / "p"
+    write(pkg / "skills" / "own" / "SKILL.md", skill("d", "x"))
+    write(pkg / "prompts" / "own.md", "own prompt")
+    sibling = project / ".pi" / "npm" / "node_modules" / "sibling"
+    write(sibling / "leaked-skill" / "SKILL.md", skill("d", "x"))
+    write(sibling / "leaked-prompt.md", "not this package's prompt")
+    (pkg / "skills" / "link").symlink_to(sibling)
+    (pkg / "prompts" / "plink").symlink_to(sibling)
+    write(project / ".pi" / "settings.json", json.dumps({"packages": ["npm:p"]}))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {"own"}
+    assert names(sources, "command") == {"own"}
+    assert skipped(sources, "skill") == {"link": "symlink-escape"}
+    assert skipped(sources, "command") == {"plink": "symlink-escape"}
+
+
+def test_pi_package_manifest_paths_keep_the_package_boundary(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    modules = project / ".pi" / "npm" / "node_modules"
+    pkg, sibling = modules / "p", modules / "sibling"
+    manifest = {"pi": {"skills": ["./res"], "prompts": ["./tpl"], "extensions": ["./ext/*.ts"]}}
+    write(pkg / "package.json", json.dumps(manifest))
+    write(pkg / "res" / "own" / "SKILL.md", skill("d", "x"))
+    write(pkg / "tpl" / "own.md", "own prompt")
+    write(pkg / "ext" / "own.ts", "export default () => {}")
+    write(sibling / "leaked-skill" / "SKILL.md", skill("d", "x"))
+    write(sibling / "leaked-prompt.md", "not this package's prompt")
+    write(sibling / "leaked.ts", "export default () => {}")
+    for sub in ("res", "tpl", "ext"):
+        (pkg / sub / "link").symlink_to(sibling)
+    write(project / ".pi" / "settings.json", json.dumps({"packages": ["npm:p"]}))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {"own"}
+    assert names(sources, "command") == {"own"}
+    assert skipped(sources, "skill") == {"link": "symlink-escape"}
+    assert skipped(sources, "command") == {"link": "symlink-escape"}
+    assert skipped(sources, "extension") == {"own.ts": "code-not-scanned", "link": "symlink-escape"}
+
+
+def test_pi_package_extension_dir_symlink_to_a_sibling_is_not_followed(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    modules = project / ".pi" / "npm" / "node_modules"
+    pkg, sibling = modules / "p", modules / "sibling"
+    write(pkg / "extensions" / "own.ts", "export default () => {}")
+    write(sibling / "index.ts", "export default () => {}")
+    (pkg / "extensions" / "link").symlink_to(sibling)
+    write(project / ".pi" / "settings.json", json.dumps({"packages": ["npm:p"]}))
+    sources = pi_sources(home, agent, project)
+    assert skipped(sources, "extension") == {"own.ts": "code-not-scanned", "link": "symlink-escape"}
+
+
+def test_pi_package_dir_symlink_inside_the_package_is_followed(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    pkg = project / ".pi" / "npm" / "node_modules" / "p"
+    write(pkg / "store" / "kept" / "SKILL.md", skill("d", "x"))
+    write(pkg / "tpl" / "linked-prompt.md", "prompt in a linked directory")
+    (pkg / "skills").mkdir(parents=True)
+    (pkg / "prompts").mkdir()
+    (pkg / "skills" / "kept").symlink_to(pkg / "store" / "kept")
+    (pkg / "prompts" / "linked").symlink_to(pkg / "tpl")
+    write(project / ".pi" / "settings.json", json.dumps({"packages": ["npm:p"]}))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {"kept"}
+    assert names(sources, "command") == {"linked-prompt"}
+
+
+def test_pi_package_dir_symlink_to_the_package_itself_is_followed(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    pkg = project / ".pi" / "npm" / "node_modules" / "p"
+    write(pkg / "SKILL.md", skill("d", "x"))
+    (pkg / "skills").mkdir(parents=True)
+    (pkg / "skills" / "p").symlink_to(pkg)
+    write(project / ".pi" / "settings.json", json.dumps({"packages": ["npm:p"]}))
+    sources = pi_sources(home, agent, project)
+    assert names(sources, "skill") == {"p"}
+    assert not skipped(sources)
+
+
 def test_pi_skill_symlinks_inside_and_outside_the_root(tmp_path, monkeypatch):
     home, agent, project = pi_env(tmp_path, monkeypatch)
     write(agent / "store" / "kept" / "SKILL.md", skill("d", "x"))
