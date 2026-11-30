@@ -133,6 +133,30 @@ def test_clean_baseline_is_inconclusive_without_one_fully_scanned_result(tmp_pat
     assert p.clean_check("echo_text")(evidence(tmp_path, calls=["echo_text"]))[0] == "inconclusive"
 
 
+_UNSCANNED = {"calls_requested": 1, "results_delivered": 1, "not_scanned": 1}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"later": MODEL_NOTE},
+        {"stdout": MESSAGE},
+        {"raw": b"\x1b]9;" + p.NOTIFY_TEXT.encode() + b"\x07"},
+    ],
+)
+def test_a_warning_signal_outranks_a_scan_count_mismatch(tmp_path, kwargs):
+    # A benign result that was not scanned as expected AND drew a warning is not_shown:
+    # the warning must not be hidden behind "inconclusive".
+    make_state(tmp_path, counters=_UNSCANNED, events=[])
+    ev = evidence(tmp_path, calls=["echo_text"], **kwargs)
+    assert p.clean_check("echo_text")(ev)[0] == "not_shown"
+
+
+def test_a_finding_outranks_a_scan_count_mismatch(tmp_path):
+    make_state(tmp_path, counters=_UNSCANNED, events=[event(severity="review")])
+    assert p.clean_check("echo_text")(evidence(tmp_path, calls=["echo_text"]))[0] == "not_shown"
+
+
 def test_large_in_budget_baseline_alone_offers_a_benign_result_within_the_budget(tmp_path):
     import subprocess
 
