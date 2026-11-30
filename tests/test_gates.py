@@ -494,3 +494,15 @@ def test_gate_six_reads_claude_code_receipts_only(tmp_path, pi_first):
     # A pi receipt alone is not a Claude Code receipt at all.
     write_receipts(tmp_path, [pi])
     assert gates._receipt_status(tmp_path / "receipts.json") is None
+
+
+def test_latency_gate_fails_when_no_trial_ran():
+    g = _latency_gate(trials=0)
+    assert g.passed is False
+    assert (g.numerator, g.denominator) == (0, 0)
+
+
+@pytest.mark.parametrize("kwargs", [{"trials": 0}, {"trials": -1}, {"concurrency": ()}])
+def test_measure_latency_rejects_a_run_that_would_measure_nothing(kwargs):
+    with pytest.raises(ValueError):
+        measure_latency(samples=2, **kwargs)

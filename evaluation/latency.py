@@ -188,6 +188,8 @@ def measure_latency(
     hook: Path = HOOK,
     trials: int = 3,
 ) -> LatencyReport:
+    if trials < 1 or not concurrency:
+        raise ValueError("measure_latency needs at least one trial and one concurrency")
     items = payloads(samples)
     sizes = [len(p.encode()) for _, p in items]
     return LatencyReport(

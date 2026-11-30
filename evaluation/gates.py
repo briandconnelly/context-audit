@@ -287,7 +287,8 @@ def _latency_gate(latency: LatencyReport | None) -> GateResult:
     for r in latency.runs:
         by_concurrency[r.concurrency].append(r)
     groups = sorted(by_concurrency.items())
-    bad = any(
+    # No trial at all measured nothing, so it cannot pass.
+    bad = not groups or any(
         statistics.median(r.p95_ms for r in runs) > P95_LIMIT_MS
         or any(r.timeouts or r.failures for r in runs)
         for _, runs in groups
