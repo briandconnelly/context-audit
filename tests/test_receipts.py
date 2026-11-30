@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -382,3 +383,27 @@ def test_installed_pi_version_is_bounded(tmp_path, monkeypatch):
     assert time.monotonic() - start < 5
     monkeypatch.setenv("PATH", "/nonexistent")
     assert receipts.installed_pi_version() is None
+
+
+def test_installed_pi_version_runs_in_a_neutral_directory_and_environment(tmp_path, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    seen = tmp_path / "seen"
+    fake = bindir / "pi"
+    fake.write_text(f"#!/bin/sh\n{{ pwd; env; }} > {seen}\necho 1.7.0\n")
+    fake.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
+    monkeypatch.setenv("CTXA_SECRET_TOKEN", "do-not-pass")
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "real-agent"))
+    assert receipts.installed_pi_version() == "1.7.0"
+    lines = seen.read_text().splitlines()
+    cwd, env = Path(lines[0]).resolve(), dict(x.split("=", 1) for x in lines[1:] if "=" in x)
+    assert cwd != work.resolve() and not cwd.exists()  # a temporary directory, removed after
+    assert "CTXA_SECRET_TOKEN" not in env
+    assert env["HOME"] != str(Path.home()) and env["PI_CODING_AGENT_DIR"] != str(
+        tmp_path / "real-agent"
+    )
+    assert env["PI_OFFLINE"] == "1"

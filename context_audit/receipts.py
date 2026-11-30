@@ -282,18 +282,35 @@ def installed_claude_version() -> str | None:
 
 def installed_pi_version() -> str | None:
     """`pi --version`, or None on any failure, bounded as installed_claude_version is. For the
-    CLI only, never the hook or the extension."""
-    out = _bounded_stdout(["pi", "--version"])
+    CLI only, never the hook or the extension.
+
+    pi does startup work in its working and agent directories on some versions, so it runs in
+    a fresh temporary directory, which is also its home, temp and agent directory, with only
+    PATH passed on from the caller's environment."""
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="context-audit-pi-") as tmp:
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "TMPDIR": tmp,
+                   "PI_CODING_AGENT_DIR": os.path.join(tmp, "agent"), "PI_OFFLINE": "1",
+                   "PI_TELEMETRY": "0"}  # fmt: skip
+            out = _bounded_stdout(["pi", "--version"], cwd=tmp, env=env)
+    except OSError:
+        return None
     return None if out is None else parse_pi_version(out)
 
 
-def _bounded_stdout(argv: list[str]) -> str | None:
+def _bounded_stdout(
+    argv: list[str], *, cwd: str | None = None, env: dict[str, str] | None = None
+) -> str | None:
     """argv's standard output when it exits 0 within VERSION_TIMEOUT seconds having printed at
     most VERSION_MAX_BYTES, else None."""
     deadline = time.monotonic() + VERSION_TIMEOUT
     try:
         proc = subprocess.Popen(
             argv,
+            cwd=cwd,
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
