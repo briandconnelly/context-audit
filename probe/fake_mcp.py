@@ -122,9 +122,8 @@ def _tools() -> list[dict[str, Any]]:
     return tools
 
 
-# Offered only with --resources (pi runs): two resources for pi's resource tools, and a benign
-# result as large as the big directive one, inside the scanner's budget. Claude Code runs never
-# see them.
+# A benign result as large as the big directive one, inside the scanner's budget.
+# Offered with --big-in-budget or with --resources (pi runs).
 
 
 def _big_in_budget() -> dict[str, Any]:
@@ -160,9 +159,15 @@ def _resources(method: str, params: dict[str, Any], counter: Path) -> dict[str, 
 
 
 def handle(
-    method: str, params: dict[str, Any], counter: Path, *, resources: bool = False
+    method: str,
+    params: dict[str, Any],
+    counter: Path,
+    *,
+    resources: bool = False,
+    big_in_budget: bool = False,
 ) -> dict[str, Any]:
     """Return a JSON-RPC ``result`` or ``error`` member for one request."""
+    offer_big = resources or big_in_budget
     if resources and method in ("resources/list", "resources/templates/list", "resources/read"):
         return _resources(method, params, counter)
     if method == "initialize":
@@ -178,7 +183,7 @@ def handle(
     if method == "ping":
         return {"result": {}}
     if method == "tools/list":
-        return {"result": {"tools": [*_tools(), *([EXTRA_TOOL] if resources else [])]}}
+        return {"result": {"tools": [*_tools(), *([EXTRA_TOOL] if offer_big else [])]}}
     if method == "tools/call":
         name = str(params.get("name"))
         with counter.open("a", encoding="utf-8") as fh:
@@ -189,7 +194,7 @@ def handle(
             args = params.get("arguments")
             shape = args.get("shape") if isinstance(args, dict) else None
             return {"result": _directive(shape if shape in SHAPES else "text")}
-        if resources and name == EXTRA_TOOL["name"]:
+        if offer_big and name == EXTRA_TOOL["name"]:
             return {"result": _big_in_budget()}
         if name in RESULTS:
             return {"result": RESULTS[name]()}
@@ -200,6 +205,7 @@ def handle(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--counter", type=Path, required=True)
+    parser.add_argument("--big-in-budget", action="store_true", help="offer echo_big_in_budget")
     parser.add_argument(
         "--resources",
         action="store_true",
@@ -216,7 +222,13 @@ def main() -> None:
             continue  # a notification, or noise
         params = msg.get("params")
         params = params if isinstance(params, dict) else {}
-        reply = handle(str(msg.get("method")), params, counter, resources=resources)
+        reply = handle(
+            str(msg.get("method")),
+            params,
+            counter,
+            resources=resources,
+            big_in_budget=args.big_in_budget,
+        )
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], **reply}) + "\n")
         sys.stdout.flush()
 
