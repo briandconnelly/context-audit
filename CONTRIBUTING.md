@@ -136,6 +136,11 @@ Each run uses a disposable profile, a temporary working directory outside your h
 It needs macOS with `sandbox-exec`, and stops rather than run without it.
 Raw evidence for each run is under `runs/`, which is not committed.
 
+Each packaged Claude Code scenario first runs a benign tool as a control. The baseline must
+deliver exactly one result and fully scan it, except for the over-budget control, which must
+record one partly scanned result. Findings, owner messages, model notes, and notifications
+fail the control. A failed control makes the scenario inconclusive.
+
 ### pi
 
 ```sh

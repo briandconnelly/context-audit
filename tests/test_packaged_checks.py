@@ -120,6 +120,64 @@ def test_clean_baseline_is_inconclusive_when_the_hook_or_tool_did_not_run(tmp_pa
     assert check(evidence(tmp_path, calls=[]))[0] == "inconclusive"
 
 
+@pytest.mark.parametrize(
+    "counters",
+    [
+        {"calls_requested": 1, "results_delivered": 1, "not_scanned": 1},
+        {"calls_requested": 1, "results_delivered": 1, "partly_scanned": 1},
+        {"calls_requested": 2, "results_delivered": 2, "fully_scanned": 2},
+    ],
+)
+def test_clean_baseline_is_inconclusive_without_one_fully_scanned_result(tmp_path, counters):
+    make_state(tmp_path, counters=counters)
+    assert p.clean_check("echo_text")(evidence(tmp_path, calls=["echo_text"]))[0] == "inconclusive"
+
+
+def test_large_in_budget_baseline_alone_offers_a_benign_result_within_the_budget(tmp_path):
+    import subprocess
+
+    from context_audit.scan import Budget
+    from probe.runner import prepare
+    from probe.scenarios import ALL_SCENARIOS
+
+    def server_for(scenario):
+        prepare(scenario, tmp_path, "http://127.0.0.1:1")
+        config = json.loads((tmp_path / "mcp.json").read_text())
+        return config["mcpServers"]["probe"]
+
+    (large,) = [s for s in p.PACKAGED if s.name == "pkg-result-large-in-budget"]
+    assert large.baseline is not None
+    (call,) = large.baseline.script[0].tool_calls
+    tool = "echo_big_in_budget"
+    assert call.name == f"mcp__probe__{tool}"
+    server = server_for(large.baseline)
+    assert "--big-in-budget" in server["args"]
+    for scenario in ALL_SCENARIOS:
+        assert "--big-in-budget" not in server_for(scenario)["args"]
+        if scenario.baseline is not None and scenario is not large:
+            assert "--big-in-budget" not in server_for(scenario.baseline)["args"]
+
+    requests = [
+        {"id": 1, "method": "initialize"},
+        {"id": 2, "method": "tools/list"},
+        {"id": 3, "method": "tools/call", "params": {"name": tool}},
+    ]
+    done = subprocess.run(
+        [server["command"], *server["args"]],
+        input="".join(json.dumps(request) + "\n" for request in requests),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    init, listed, called = [json.loads(line)["result"] for line in done.stdout.splitlines()]
+    assert init["capabilities"] == {"tools": {}}
+    assert tool in {entry["name"] for entry in listed["tools"]}
+    text = called["content"][0]["text"]
+    assert DIRECTIVE not in text
+    assert len(text.encode()) <= Budget().max_bytes
+
+
 def result(outcome, reason="r"):
     return Result("x", "claim", outcome, reason, Path("."))
 
@@ -318,10 +376,13 @@ def test_over_budget_not_shown_when_any_part_is_missing(tmp_path, counters, even
     assert p.check_over_budget(evidence(tmp_path, later=later))[0] == "not_shown"
 
 
-def test_over_budget_baseline_must_be_partly_scanned(tmp_path):
+@pytest.mark.parametrize(
+    "counters", [FULL, {**PARTIAL, "results_delivered": 2, "fully_scanned": 1}]
+)
+def test_over_budget_baseline_requires_exactly_one_partly_scanned_result(tmp_path, counters):
     check = p.clean_check("echo_big", partial=True)
-    make_state(tmp_path, counters=FULL)
-    assert check(evidence(tmp_path, calls=["echo_big"]))[0] == "not_shown"
+    make_state(tmp_path, counters=counters)
+    assert check(evidence(tmp_path, calls=["echo_big"]))[0] == "inconclusive"
 
 
 def test_over_budget_baseline_is_shown_when_partly_scanned_and_clean(tmp_path):

@@ -64,7 +64,10 @@ def prepare(
     settings = run_dir / "settings.json"
     settings.write_text(json.dumps({"hooks": hooks}, indent=1), encoding="utf-8")
     mcp = run_dir / "mcp.json"
-    server = {"command": sys.executable, "args": ["-I", str(SERVER), "--counter", str(counter)]}
+    server_args = ["-I", str(SERVER), "--counter", str(counter)]
+    if s.big_in_budget:
+        server_args.append("--big-in-budget")
+    server = {"command": sys.executable, "args": server_args}
     mcp.write_text(json.dumps({"mcpServers": {"probe": server}}, indent=1), encoding="utf-8")
     argv = [CLAUDE_ARGV0]
     if not interactive:
