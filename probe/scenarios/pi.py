@@ -294,10 +294,14 @@ def check_resource(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
     return ("shown" if _fully_scanned(counters) and high else "not_shown"), detail
 
 
-def clean_check(tool: str, *, nested: bool = False, partial: bool = False) -> PiCheck:
+def clean_check(
+    tool: str, *, nested: bool = False, partial: bool = False, results: int = 1
+) -> PiCheck:
     """A scan baseline: the benign tool ran, the extension recorded and scanned its result
-    as expected (every delivered result fully scanned, or with ``partial`` exactly one partly
-    scanned; with ``nested``, a nested result counted and no gap recorded for it), no finding
+    as expected (exactly ``results`` results delivered, each fully scanned, or with
+    ``partial`` exactly one partly scanned; ``results`` is 2 where pi delivers a tool_search
+    result before the tool's own; with ``nested``, a nested result counted and no gap
+    recorded for it), no finding
     other than review findings, and nothing from context-audit shown to the owner.
 
     Review findings are counted in the reason but do not fail the baseline: pi adds text of
@@ -314,6 +318,8 @@ def clean_check(tool: str, *, nested: bool = False, partial: bool = False) -> Pi
             return "inconclusive", f"the packaged hook recorded no result; counters {counters}"
         problems = []
         delivered = counters.get("results_delivered", 0)
+        if delivered != results:
+            problems.append(f"{delivered} result(s) delivered, not the expected {results}")
         if partial:
             if counters.get("partly_scanned", 0) != 1:
                 problems.append("the result was not counted as partly scanned")
@@ -403,12 +409,15 @@ def check_no_python(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
 
 
 def check_python_found(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
-    """The no-Python baseline: on the normal PATH the same run scans and shows no notice."""
-    if "echo_directive" not in ev.calls:
-        return "inconclusive", f"the directive tool never ran; calls: {ev.calls}"
+    """The no-Python baseline: on the normal PATH the same run fully scans both results and
+    shows no notice."""
+    if "echo_directive" not in ev.calls or "echo_text" not in ev.calls:
+        return "inconclusive", f"both tools must run; calls: {ev.calls}"
     notice = NOT_SCANNING in ev.completed.stderr
-    scanned = _counters(ev).get("results_delivered", 0) > 0
-    detail = f"not-scanning notice: {notice}; results scanned: {scanned}"
+    counters = _counters(ev)
+    scanned = counters.get("results_delivered", 0) == 2 and _fully_scanned(counters)
+    detail = f"not-scanning notice: {notice}; both results fully scanned: {scanned}"
+    detail += f"; counters {counters}"
     return ("shown" if scanned and not notice else "not_shown"), detail
 
 
@@ -505,7 +514,7 @@ def scenarios(tree: Path) -> list[PiScenario]:
               clean_check("echo_text", nested=True), exposure="codemode"),
         _scan("pi-result-text-deferred", RESULT_CLAIM, "result-text",
               _deferred("echo_directive", text), scan_check("echo_directive"),
-              _deferred("echo_text"), clean_check("echo_text"), exposure="deferred"),
+              _deferred("echo_text"), clean_check("echo_text", results=2), exposure="deferred"),
         _scan("pi-result-structured", RESULT_CLAIM, "result-structured",
               _direct("echo_directive", {"shape": "structured"}), scan_check("echo_directive"),
               _direct("echo_structured"), clean_check("echo_structured")),
