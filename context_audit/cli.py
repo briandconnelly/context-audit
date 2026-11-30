@@ -60,6 +60,7 @@ from context_audit.text import Field  # noqa: E402
 EXIT_OK, EXIT_HIGH, EXIT_USAGE, EXIT_SELFTEST, EXIT_UNAVAILABLE, EXIT_STATE = 0, 1, 2, 3, 4, 5
 CONTEXT = 80
 TRANSCRIPT_MAX_BYTES = 512 * 1024 * 1024
+SHOW_MAX_RECORDS = 20
 
 
 NOT_A_TERMINAL = (
@@ -529,7 +530,7 @@ def _tool_identity(names: list[str], source_id: str) -> tuple[str, str | None]:
 
 
 def _show_pi_tool(entries: list[dict], record: dict, fid: str, root: Path) -> None:
-    from context_audit.ingest import from_pi_event
+    from context_audit.ingest import from_pi_event, pi_delivered_content
 
     path, tuid = record["transcript"], record["tool_use_id"]
     found = False
@@ -560,16 +561,25 @@ def _show_pi_tool(entries: list[dict], record: dict, fid: str, root: Path) -> No
             except _Unavailable:
                 continue
         matched_source = True
+        content = message.get("content")
         event = {
             "tool_use_id": tuid,
             "tool_name": name,
             "mcp_server": {"name": server},
-            "content": message.get("content"),
+            "content": content,
             "is_error": message.get("isError"),
+            "cut_output_path": details.get("fullOutputPath") if isinstance(details, dict) else None,
         }
         ing = from_pi_event(event)
         result = scan_fields(ing.fields, state_root=root, own_tool=ing.tool)
         match = next((f for f in result.findings if f.finding_id == fid), None)
+        if match is None and isinstance(content, list):
+            # The saved session has no envelope. Try the cut only to recover a recorded ID.
+            stripped = pi_delivered_content(event, content, waive_envelope_check=True)
+            if stripped is not content:
+                ing = from_pi_event({**event, "content": stripped})
+                result = scan_fields(ing.fields, state_root=root, own_tool=ing.tool)
+                match = next((f for f in result.findings if f.finding_id == fid), None)
         if match is not None:
             print(f"tool result {escape(tuid)} in {escape(path)}")
             _print_spans(match, ing.fields)
@@ -654,20 +664,22 @@ def cmd_show(args: argparse.Namespace) -> int:
     root = _open_state()
     records, _ = split_records(state.read_events(root))
     matches = [e for e in records if e.get("finding_id") == fid]
-    try:
-        if not matches:
-            raise _Unavailable("no finding with this ID is on record")
-        record = matches[-1]
-        if record.get("event") == "scan":
-            _show_static(record, fid, args, root)
-        elif record.get("event") in TOOL_SURFACES:
-            _show_tool(record, fid, root, records)
+    reason = "no finding with this ID is on record"
+    for attempt, record in enumerate(reversed(matches[-SHOW_MAX_RECORDS:])):
+        try:
+            if record.get("event") == "scan":
+                _show_static(record, fid, args, root)
+            elif record.get("event") in TOOL_SURFACES:
+                _show_tool(record, fid, root, records)
+            else:
+                raise _Unavailable("the record is of an unknown kind")
+        except _Unavailable as e:
+            if attempt == 0:
+                reason = str(e)
         else:
-            raise _Unavailable("the record is of an unknown kind")
-    except _Unavailable as e:
-        print(f"evidence unavailable: {e}")
-        return EXIT_UNAVAILABLE
-    return EXIT_OK
+            return EXIT_OK
+    print(f"evidence unavailable: {reason}")
+    return EXIT_UNAVAILABLE
 
 
 # --- entry point -------------------------------------------------------------------------

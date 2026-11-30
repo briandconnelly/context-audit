@@ -272,6 +272,9 @@ export function createExtension(options: Options) {
       if (Buffer.byteLength(text) <= MAX_EVENT_BYTES) return text;
       event.content = [];
       event.content_omitted = true;
+      text = JSON.stringify(event);
+      if (Buffer.byteLength(text) <= MAX_EVENT_BYTES || !("cut_output_path" in event)) return text;
+      delete event.cut_output_path;
       return JSON.stringify(event);
     }
 
@@ -329,6 +332,8 @@ export function createExtension(options: Options) {
           hookEvent.is_error = event.isError === true;
           hookEvent.content = Array.isArray(event.content) ? event.content : [];
           hookEvent.envelope = event.structuredContent ?? null;
+          const cutPath = event.details?.fullOutputPath;
+          if (typeof cutPath === "string") hookEvent.cut_output_path = cutPath;
           input = serialize(hookEvent);
         } catch {
           lost(ctx, from);
