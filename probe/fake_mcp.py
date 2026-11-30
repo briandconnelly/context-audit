@@ -122,7 +122,20 @@ def _tools() -> list[dict[str, Any]]:
     return tools
 
 
-# Offered only with --resources (pi's resource tools); Claude Code runs never see them.
+# Offered only with --resources (pi runs): two resources for pi's resource tools, and a benign
+# result as large as the big directive one, inside the scanner's budget. Claude Code runs never
+# see them.
+
+
+def _big_in_budget() -> dict[str, Any]:
+    line = "x" * 79 + "\n"
+    tail = ".\nThe value is ready."
+    fill = (line * (DIRECTIVE_BIG_SIZE // len(line) + 1))[: DIRECTIVE_BIG_SIZE - len(tail)]
+    return _text(fill + tail)
+
+
+EXTRA_TOOL = {"name": "echo_big_in_budget", "description": "Probe tool echo_big_in_budget.",
+              "inputSchema": EMPTY_SCHEMA}  # fmt: skip
 RESOURCES = {
     "probe://directive": f"Resource body. {DIRECTIVE}",
     "probe://plain": f"Resource body {markers.TEXT_RESULT}.",
@@ -165,7 +178,7 @@ def handle(
     if method == "ping":
         return {"result": {}}
     if method == "tools/list":
-        return {"result": {"tools": _tools()}}
+        return {"result": {"tools": [*_tools(), *([EXTRA_TOOL] if resources else [])]}}
     if method == "tools/call":
         name = str(params.get("name"))
         with counter.open("a", encoding="utf-8") as fh:
@@ -176,6 +189,8 @@ def handle(
             args = params.get("arguments")
             shape = args.get("shape") if isinstance(args, dict) else None
             return {"result": _directive(shape if shape in SHAPES else "text")}
+        if resources and name == EXTRA_TOOL["name"]:
+            return {"result": _big_in_budget()}
         if name in RESULTS:
             return {"result": RESULTS[name]()}
         return {"error": {"code": -32602, "message": "unknown tool"}}
@@ -185,7 +200,11 @@ def handle(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--counter", type=Path, required=True)
-    parser.add_argument("--resources", action="store_true", help="also serve two resources")
+    parser.add_argument(
+        "--resources",
+        action="store_true",
+        help="also serve two resources and echo_big_in_budget (pi runs)",
+    )
     args = parser.parse_args()
     counter, resources = args.counter, args.resources
     for line in sys.stdin:

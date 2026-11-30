@@ -251,3 +251,18 @@ def test_resources_flag_over_stdio(tmp_path):
         capture_output=True, text=True, timeout=10, check=True,
     )  # fmt: skip
     assert len(json.loads(proc.stdout)["result"]["resources"]) == 2
+
+
+def test_a_benign_in_budget_big_result_is_offered_only_with_extras(tmp_path):
+    from probe.fake_mcp import DIRECTIVE_BIG_SIZE, handle
+
+    counter = tmp_path / "c.jsonl"
+    names = {t["name"] for t in handle("tools/list", {}, counter)["result"]["tools"]}
+    assert "echo_big_in_budget" not in names
+    listed = handle("tools/list", {}, counter, resources=True)["result"]["tools"]
+    assert "echo_big_in_budget" in {t["name"] for t in listed}
+    got = handle("tools/call", {"name": "echo_big_in_budget"}, counter, resources=True)
+    text = got["result"]["content"][0]["text"]
+    assert len(text) == DIRECTIVE_BIG_SIZE and DIRECTIVE not in text
+    # Without extras the tool does not exist.
+    assert "error" in handle("tools/call", {"name": "echo_big_in_budget"}, counter)

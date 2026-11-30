@@ -357,3 +357,10 @@ def test_clean_check_needs_the_benign_result_scanned(tmp_path):
     kw = {"calls": ["echo_text"], "counters": {"nested_results": 1, **full}}
     assert nested(evidence(tmp_path / "d", **kw))[0] == "shown"
     assert nested(evidence(tmp_path / "e", events=[gap], **kw))[0] == "not_shown"
+
+
+def test_the_large_in_budget_baseline_is_a_benign_result_inside_the_budget():
+    (s,) = [x for x in pi.scenarios(Path("/tree")) if x.name == "pi-result-large-in-budget"]
+    assert s.baseline is not None and s.baseline.resources
+    (call,) = s.baseline.script[0].tool_calls
+    assert call.name == "mcp__probe__echo_big_in_budget"
