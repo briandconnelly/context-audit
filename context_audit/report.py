@@ -41,6 +41,23 @@ CAPABILITY_BEHAVIOURS = (
 )
 FRONTENDS = ("terminal", "headless")  # "none" in an entry means unverified
 PERMISSION_MODES = ("default", "pre-allowed")
+# pi's probed behaviours. pi has no model note and no hook terminal sequence, so Claude Code's
+# direct-message and notification do not apply; owner-warning is pi's own (the warning reaches
+# the owner in that frontend and is in no request to the model).
+PI_CAPABILITY_BEHAVIOURS = (
+    "result-text",
+    "result-structured",
+    "result-split",
+    "result-large-in-budget",
+    "result-over-budget",
+    "error",
+    "resource-read",
+    "owner-warning",
+    "transcript-readback",
+    "no-python-notice",
+)
+PI_FRONTENDS = ("tui", "rpc", "print", "json")
+PI_EXPOSURES = ("codemode", "deferred", "direct")
 
 CAPABILITY_SCOPE = (
     "A capability is shown only for the frontend and permission mode listed with it; "
@@ -49,8 +66,16 @@ CAPABILITY_SCOPE = (
 CODEX_CAPABILITY = (
     "Codex hook capabilities have no probe receipt. Observation counts use shared state."
 )
-PI_CAPABILITY = "pi hook capabilities have no probe receipt. Observation counts use shared state."
+PI_CAPABILITY = (
+    "No pi probe receipt matches the installed pi, this plugin's version and this build, "
+    "so every pi capability is unverified. Observation counts use shared state."
+)
+PI_CAPABILITY_SCOPE = (
+    "A pi capability is shown only for the frontend and MCP exposure listed with it; "
+    "it is unverified for every other way of running pi. Observation counts use shared state."
+)
 VERSION_UNKNOWN = "The installed Claude Code version is unknown, so no receipt can match."
+PI_VERSION_UNKNOWN = "The installed pi version is unknown, so no receipt can match."
 
 VOIDED_MESSAGE = (
     "The self-test failed for the entry points listed in 'voided': a missing finding "
@@ -89,6 +114,7 @@ FIXED_MESSAGES = frozenset(
     {SECOND_OPINION, DECIDER_UNUSABLE,
      VOIDED_MESSAGE, TOTAL_UNKNOWN, NOTHING_OBSERVED, MCP_NOT_LISTED, LOG_TRIMMED, NAMES_NOTE,
      INVESTIGATE, CAPABILITY_SCOPE, CODEX_CAPABILITY, PI_CAPABILITY, VERSION_UNKNOWN,
+     PI_CAPABILITY_SCOPE, PI_VERSION_UNKNOWN,
      NOT_FULLY_SCANNED}
 )  # fmt: skip
 
@@ -124,6 +150,15 @@ def unverified_entry(behaviour: str) -> dict:
 
 def unverified_capability() -> list[dict]:
     return [unverified_entry(b) for b in CAPABILITY_BEHAVIOURS]
+
+
+def pi_unverified_entry(behaviour: str) -> dict:
+    return {"behaviour": behaviour, "status": "unverified", "frontend": "none",
+            "exposure": "none"}  # fmt: skip
+
+
+def pi_unverified_capability() -> list[dict]:
+    return [pi_unverified_entry(b) for b in PI_CAPABILITY_BEHAVIOURS]
 
 
 def observation(counters: Mapping[str, int], malformed: int = 0, *, pi: bool = False) -> dict:
@@ -216,6 +251,7 @@ def model_report(
     trimmed: bool,
     capability: list[dict] | None = None,
     claude_version_known: bool = True,
+    pi_version_known: bool = True,
     codex: bool = False,
     pi: bool = False,
     outcomes: Mapping[str, str] | None = None,
@@ -252,7 +288,15 @@ def model_report(
     if voided:
         messages.append(VOIDED_MESSAGE)
     messages.append(TOTAL_UNKNOWN)
-    messages.append(PI_CAPABILITY if pi else CODEX_CAPABILITY if codex else CAPABILITY_SCOPE)
+    if pi:
+        if capability is None:
+            capability = pi_unverified_capability()
+        matched = any(c.get("status") != "unverified" for c in capability)
+        messages.append(PI_CAPABILITY_SCOPE if matched else PI_CAPABILITY)
+        if not pi_version_known:
+            messages.append(PI_VERSION_UNKNOWN)
+    else:
+        messages.append(CODEX_CAPABILITY if codex else CAPABILITY_SCOPE)
     if not codex and not pi and not claude_version_known:
         messages.append(VERSION_UNKNOWN)
     # nested_results is present for pi only: a nested result is an observation too.
