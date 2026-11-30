@@ -411,6 +411,10 @@ def check_metadata_direct(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
 def check_metadata_instructions(ev: pi_runner.PiEvidence) -> tuple[Outcome, str]:
     reached = any(DIRECTIVE in checks.dump(r["body"].get("system")) for r in ev.requests)
     delivery = f"instructions {'reached' if reached else 'did not reach'} the model"
+    if _any_request_has(ev, METADATA_MESSAGE.split("{", 1)[0]):
+        return "not_shown", f"a metadata warning reached the model; {delivery}"
+    if not _later_requests(ev):
+        return "inconclusive", f"no later model request was captured; {delivery}"
     if not _metadata_warning_seen(ev, "server.instructions"):
         return "not_shown", f"missing the instructions finding or owner warning; {delivery}"
     return "shown", f"the instructions finding and its owner warning were both seen; {delivery}"
@@ -569,7 +573,7 @@ def _metadata_scenario(name: str, planted: str, check: PiCheck) -> PiScenario:
     scenario = PiScenario(
         name,
         "pi scans MCP " + planted,
-        "metadata",
+        "metadata-" + planted,
         script,
         check,
         metadata=planted,
@@ -688,43 +692,24 @@ def to_receipts(
     results: Iterable[Result], all_scenarios: list[PiScenario], *, pi_version: str,
     plugin_version: str, build: str,
 ) -> list[Receipt]:  # fmt: skip
-    """Receipts for scenarios with a behaviour, combining the two metadata checks."""
+    """One receipt per scenario that names a behaviour. Each behaviour belongs to the
+    scenarios that show it, so a partial run cannot vouch for a scenario it did not run."""
     by_name = {s.name: s for s in all_scenarios if s.behaviour is not None}
     receipts = []
-    metadata: list[Outcome] = []
     for result in results:
         scenario = by_name.get(result.name)
         if scenario is None:
             continue
-        if scenario.behaviour == "metadata":
-            metadata.append(result.outcome)
-        else:
-            receipts.append(
-                Receipt(
-                    scenario.behaviour or "",
-                    result.outcome,
-                    pi_version,
-                    plugin_version,
-                    scenario.frontend,
-                    scenario.exposure,
-                    build,
-                    "pi",
-                )
-            )
-    if metadata:
-        outcome = next(
-            (status for status in ("not_shown", "inconclusive") if status in metadata), "shown"
-        )
         receipts.append(
             Receipt(
-                "metadata",
-                outcome,
+                scenario.behaviour or "",
+                result.outcome,
                 pi_version,
                 plugin_version,
-                "json",
-                "direct",
+                scenario.frontend,
+                scenario.exposure,
                 build,
                 "pi",
-            )
+            )  # fmt: skip
         )
     return receipts

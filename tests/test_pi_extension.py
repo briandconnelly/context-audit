@@ -846,3 +846,24 @@ def test_the_same_flagged_metadata_is_announced_once_per_session(pi):
     out = pi.run([start(), first, wait_ms(500), changed, wait_ms(500)])
     assert len(metadata_events(pi)) == 2  # the changed description is scanned again
     assert out["notify"] == [[WARNING, "warning"]]
+
+
+def test_a_registry_larger_than_the_memory_limit_is_not_rescanned(pi):
+    # 300 unchanged tools: sent once, then nothing on later requests.
+    pi.respond(Ping=OK, ToolMetadata=OK)
+    tools = [{"name": f"mcp__probe__t{i}", "description": f"tool {i}"} for i in range(300)]
+    pi.run([start(), request_metadata(*tools), wait_ms(1500), request_metadata(*tools),
+            wait_ms(500), request_metadata(*tools), wait_ms(500)])  # fmt: skip
+    sent = [item["tool"] for e in metadata_events(pi) for item in e["items"]]
+    assert sorted(sent) == sorted(t["name"] for t in tools)
+
+
+def test_metadata_that_left_the_registry_is_scanned_again_when_it_returns(pi):
+    pi.respond(Ping=OK, ToolMetadata=OK)
+    a = {"name": "mcp__probe__a", "description": "a"}
+    b = {"name": "mcp__probe__b", "description": "b"}
+    pi.run([start(), request_metadata(a, b), wait_ms(400), request_metadata(a), wait_ms(400),
+            request_metadata(a, b), wait_ms(400)])  # fmt: skip
+    sent = [item["tool"] for e in metadata_events(pi) for item in e["items"]]
+    assert sent.count("mcp__probe__a") == 1
+    assert sent.count("mcp__probe__b") == 2

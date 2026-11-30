@@ -469,7 +469,8 @@ def test_metadata_instructions_reports_delivery_and_requires_the_matching_warnin
     assert hidden[0] == "shown" and "did not reach the model" in hidden[1]
     row = request(0)
     row["body"]["system"] = [{"type": "text", "text": DIRECTIVE}]
-    reached = pi.check_metadata_instructions(evidence(tmp_path / "shown", requests=[row], **kw))
+    later = [row, request(1, "later")]
+    reached = pi.check_metadata_instructions(evidence(tmp_path / "shown", requests=later, **kw))
     assert reached[0] == "shown" and "instructions reached the model" in reached[1]
     assert pi.check_metadata_instructions(evidence(tmp_path / "silent", events=[event]))[0] == (
         "not_shown"
@@ -486,21 +487,29 @@ def test_metadata_baseline_requires_an_observation_without_high_findings_or_warn
     assert pi.check_metadata_baseline(shown)[0] == "not_shown"
 
 
-def test_metadata_scenarios_share_a_conservative_receipt(tmp_path):
+def test_each_metadata_scenario_has_its_own_receipt(tmp_path):
     scenarios = pi.scenarios(tmp_path)
-    cases = [s for s in scenarios if s.behaviour == "metadata"]
+    cases = [s for s in scenarios if (s.behaviour or "").startswith("metadata-")]
     assert [s.metadata for s in cases] == ["description", "instructions"]
     assert all(s.baseline and s.baseline.metadata is None for s in cases)
+    kw = {"pi_version": "1.7.0", "plugin_version": "0.0.0", "build": "test"}
     rows = [
         Result(s.name, s.claim, status, "", tmp_path)
         for s, status in zip(cases, ("not_shown", "shown"), strict=True)
     ]
-    [receipt] = pi.to_receipts(
-        rows, scenarios, pi_version="1.7.0", plugin_version="0.0.0", build="test"
-    )
-    assert (receipt.behaviour, receipt.frontend, receipt.mode, receipt.status) == (
-        "metadata",
-        "json",
-        "direct",
-        "not_shown",
-    )
+    got = [(r.behaviour, r.status) for r in pi.to_receipts(rows, scenarios, **kw)]
+    assert got == [("metadata-description", "not_shown"), ("metadata-instructions", "shown")]
+    # A run of one scenario says nothing about the other.
+    only = pi.to_receipts([Result(cases[0].name, "", "shown", "", tmp_path)], scenarios, **kw)
+    assert [(r.behaviour, r.status) for r in only] == [("metadata-description", "shown")]
+
+
+def test_the_instructions_check_rejects_a_warning_sent_to_the_model(tmp_path):
+    ok = [request(0), request(1, "later")]
+    kw = {"events": [metadata_high("server.instructions")], "stderr": metadata_warning()}
+    assert pi.check_metadata_instructions(evidence(tmp_path / "a", requests=ok, **kw))[0] == "shown"
+    leaked = [request(0), request(1, metadata_warning())]
+    got = pi.check_metadata_instructions(evidence(tmp_path / "b", requests=leaked, **kw))
+    assert got[0] == "not_shown", got
+    alone = pi.check_metadata_instructions(evidence(tmp_path / "c", requests=[request(0)], **kw))
+    assert alone[0] == "inconclusive", alone

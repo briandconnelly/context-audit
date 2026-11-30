@@ -335,13 +335,7 @@ export function createExtension(options: Options) {
 
     function sendMetadata(input: string, batch: MetadataEntry[], ctx: any, from: number): void {
       const versions = batch.map(({ key, version }) => ({ key, version }));
-      for (const { key, version } of versions) {
-        metadataHashes.delete(key);
-        metadataHashes.set(key, version);
-      }
-      while (metadataHashes.size > MAX_REMEMBERED) {
-        metadataHashes.delete(metadataHashes.keys().next().value as string);
-      }
+      for (const { key, version } of versions) metadataHashes.set(key, version);
       void run(input, options.resultTimeoutMs).then((stdout) => {
         if (from !== generation) return;
         if (failed(stdout)) {
@@ -370,9 +364,11 @@ export function createExtension(options: Options) {
         const overhead = Buffer.byteLength(header) + 2; // closing brackets
         const namespaces = new Set<string>();
         const changed: MetadataEntry[] = [];
+        const present = new Set<string>(); // every identity in the registry now
 
         function collect(identity: Record<string, string>, fields: Record<string, unknown>): void {
           const key = JSON.stringify(identity);
+          present.add(key);
           let text = JSON.stringify({ ...identity, ...fields });
           const hash = createHash("sha256").update(text).digest("hex");
           if (metadataHashes.get(key)?.hash === hash) return;
@@ -403,6 +399,12 @@ export function createExtension(options: Options) {
               instructions: typeof instructions === "string" ? instructions : "",
             });
           }
+        }
+
+        // Remember every identity still registered, however many, so unchanged metadata is
+        // never sent again; forget the ones that left the registry.
+        for (const key of [...metadataHashes.keys()]) {
+          if (!present.has(key)) metadataHashes.delete(key);
         }
 
         let batch: MetadataEntry[] = [];
