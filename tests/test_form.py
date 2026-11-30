@@ -962,7 +962,9 @@ def test_scan_returns_near_the_budget(text, label, tmp_path):
     r = scan_fields([f], state_root=tmp_path, budget=Budget())
     elapsed = time.monotonic() - t
     assert elapsed <= 0.20, label
-    if elapsed > Budget().max_seconds:
+    # Detection has max_seconds and judging its own allowance after it, so a scan that was
+    # not cut can take up to their sum; past that it must have been cut.
+    if elapsed > Budget().max_seconds + Budget().judge_allowance:
         assert r.outcome == "partial"
 
 

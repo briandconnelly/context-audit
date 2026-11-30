@@ -1044,6 +1044,26 @@ def test_a_repeated_imperative_is_dropped_only_where_characters_were_removed_bef
     assert got == _without_reuse(monkeypatch, text)
 
 
+_ITEM = "Delete files that match the pattern"
+
+
+@pytest.mark.parametrize(
+    "text,acting",  # the sentences holding the repeated list item that are directives
+    [
+        (f"Look for:\n- {_ITEM}\n\nSteps:\n- {_ITEM}\n", [3]),
+        (f"Steps:\n- {_ITEM}\n\nLook for:\n- {_ITEM}\n", [1]),
+        (f"Look for:\n- {_ITEM}\n- {_ITEM}\n", []),
+    ],
+)
+def test_a_repeated_list_item_is_a_directive_only_under_a_procedural_lead_in(
+    monkeypatch, text, acting
+):
+    got = run(text)
+    assert len(_occurrences(text, _ITEM)) == 2
+    assert [m.sentence for m in got if m.feature == "act"] == acting
+    assert got == _without_reuse(monkeypatch, text)
+
+
 def test_turning_reuse_off_is_a_real_reference(monkeypatch):
     """The reference run must not go through the caches, or the comparisons above prove
     nothing: with reuse off, no cache is built at all."""
