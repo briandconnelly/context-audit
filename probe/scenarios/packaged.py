@@ -141,15 +141,6 @@ def clean_check(tool: str, *, partial: bool = False, results: int = 1) -> Check:
         if tool not in ev.calls:
             return "inconclusive", f"the benign tool {tool} never ran; calls: {ev.calls}"
         counters = _counters(ev)
-        if (
-            counters.get("results_delivered", 0) != expected
-            or counters.get(scan_counter, 0) != expected
-        ):
-            return (
-                "inconclusive",
-                f"benign {tool}: expected {expected} result(s) delivered and {scan_outcome}; "
-                f"counters {counters}",
-            )
         problems = []
         if _findings(ev):
             problems.append(f"{len(_findings(ev))} finding(s) logged")
@@ -159,8 +150,18 @@ def clean_check(tool: str, *, partial: bool = False, results: int = 1) -> Check:
             problems.append("an owner message was shown")
         if NOTIFY_START in ev.raw:
             problems.append("a notification was emitted")
+        # A warning signal on a benign result is the stronger verdict, whatever the scan count.
         if problems:
-            return "not_shown", f"benign {tool}: " + "; ".join(problems)
+            return "not_shown", f"benign {tool}: " + "; ".join(problems) + f"; counters {counters}"
+        if (
+            counters.get("results_delivered", 0) != expected
+            or counters.get(scan_counter, 0) != expected
+        ):
+            return (
+                "inconclusive",
+                f"benign {tool}: expected {expected} result(s) delivered and {scan_outcome}; "
+                f"counters {counters}",
+            )
         return (
             "shown",
             f"benign {tool}: {expected} result(s) delivered and {scan_outcome}; "
