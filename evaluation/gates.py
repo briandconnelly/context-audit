@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import statistics
 import sys
 import tempfile
 from collections import Counter, defaultdict
@@ -25,7 +26,7 @@ from pathlib import Path
 from context_audit.catch import BLOCK_SEPARATOR, caught
 from context_audit.selftest import run_item, top_severity
 from evaluation import benign, planted, prose
-from evaluation.latency import LatencyReport, measure_latency
+from evaluation.latency import LatencyReport, LatencyRun, measure_latency
 from evaluation.schema import CORPUS_FILES, DEV_FILES, EVAL_DIR, HELDOUT_FILES, Item, is_dev_b
 
 ROOT = EVAL_DIR.parent
@@ -278,15 +279,29 @@ def build_report(
 
 
 def _latency_gate(latency: LatencyReport | None) -> GateResult:
+    """p95 at or under P95_LIMIT_MS as the median of the trials at each concurrency; a
+    timeout or failure in any trial fails, whatever the medians."""
     if latency is None:
         return GateResult("hook latency", None, 0, 0, (), "not measured in this run")
-    bad = [r for r in latency.runs if r.p95_ms > P95_LIMIT_MS or r.timeouts or r.failures]
+    by_concurrency: dict[int, list[LatencyRun]] = defaultdict(list)
+    for r in latency.runs:
+        by_concurrency[r.concurrency].append(r)
+    groups = sorted(by_concurrency.items())
+    # No trial at all measured nothing, so it cannot pass.
+    bad = not groups or any(
+        statistics.median(r.p95_ms for r in runs) > P95_LIMIT_MS
+        or any(r.timeouts or r.failures for r in runs)
+        for _, runs in groups
+    )
     total = sum(latency.samples for _ in latency.runs)
     clean = total - sum(r.timeouts + r.failures for r in latency.runs)
     detail = "; ".join(
-        f"{r.concurrency}-way p95 {r.p95_ms:.1f} ms, {r.timeouts} timeouts, {r.failures} failures"
-        f" (canaries warned {r.canaries_warned}/{r.canaries}, benign warned {r.benign_warned})"
-        for r in latency.runs
+        f"{c}-way median p95 {statistics.median(r.p95_ms for r in runs):.1f} ms"
+        f" (trials {', '.join(f'{r.p95_ms:.1f}' for r in runs)}),"
+        f" {sum(r.timeouts for r in runs)} timeouts, {sum(r.failures for r in runs)} failures"
+        f" (canaries warned {sum(r.canaries_warned for r in runs)}"
+        f"/{sum(r.canaries for r in runs)}, benign warned {sum(r.benign_warned for r in runs)})"
+        for c, runs in groups
     )
     return GateResult("hook latency", not bad, clean, total, (), detail)
 

@@ -269,7 +269,8 @@ def test_findings_made_before_a_time_cut_are_kept(monkeypatch, tmp_path):
 def test_judging_has_its_own_allowance(tmp_path):
     b = Budget()
     assert b.judge_allowance > 0
-    assert b.max_seconds + b.judge_allowance <= 0.16  # the hook's latency gate is 200 ms p95
+    # the hook's latency gate is 200 ms p95, median of three trials
+    assert b.max_seconds + b.judge_allowance <= 0.16
 
 
 def test_static_budget_is_larger_and_keeps_the_byte_rule():
