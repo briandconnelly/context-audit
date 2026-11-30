@@ -37,14 +37,17 @@ from context_audit.report import (  # noqa: E402
     CAPABILITY_SCOPE,
     CODEX_CAPABILITY,
     FINDING_ID,
+    NOTHING_OBSERVED,
     PI_CAPABILITY,
     PI_CAPABILITY_SCOPE,
     PI_VERSION_UNKNOWN,
     READ_KINDS,
     TOOL_SURFACES,
     TOTAL_UNKNOWN,
+    UNATTRIBUTED_OBSERVATIONS,
     VERSION_UNKNOWN,
     escape,
+    is_gap,
     log_finding,
     model_report,
     split_records,
@@ -111,23 +114,47 @@ def _open_state() -> Path:
     return root
 
 
+def _selected_host(args: argparse.Namespace) -> str:
+    if args.pi or args.pi_dir is not None:
+        return "pi"
+    if args.codex or args.codex_dir is not None:
+        return "codex"
+    return "claude"
+
+
 def _capability(root: Path, args: argparse.Namespace) -> dict:
     """model_report arguments from the receipts that match the installed host (Claude Code or
     pi) and this plugin."""
-    if args.pi or args.pi_dir is not None:
+    host = _selected_host(args)
+    if host == "pi":
         pi_version = installed_pi_version()
         return {
             "pi": True,
             "capability": capability(root, pi_version, __version__, host="pi"),
             "pi_version_known": pi_version is not None,
         }
-    if args.codex or args.codex_dir is not None:
+    if host == "codex":
         return {"codex": True}
     version = installed_claude_version()
     return {
         "capability": capability(root, version, __version__),
         "claude_version_known": version is not None,
     }
+
+
+def _observed(root: Path, args: argparse.Namespace) -> tuple[dict[str, int], list[dict], int, bool]:
+    host = _selected_host(args)
+    counters, unattributed = state.read_host_counters(root, host)
+    raw_events, rejected = state.read_events_counted(root)
+    events, malformed = split_records(raw_events)
+    log = []
+    for e in events:
+        if e["event"] in TOOL_SURFACES:
+            if e.get("host") == host:
+                log.append(e)
+            elif e.get("host") is None:
+                unattributed = True
+    return counters, log, malformed + rejected, unattributed
 
 
 def _scan_source(source: Source, root: Path) -> tuple[list[Field], ScanResult | None]:
@@ -223,13 +250,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
             continue
         on_record.add(f.finding_id)
         state.append_event(root, _scan_record(f, s, results_by_source[s.source_id]))
-    raw_events, rejected = state.read_events_counted(root)
-    events, malformed = split_records(raw_events)
-    malformed += rejected
-    log = [e for e in events if e.get("event") in TOOL_SURFACES]
+    counters, log, malformed, unattributed = _observed(root, args)
     rep = model_report(
         selftest=results,
-        counters=state.read_counters(root),
+        counters=counters,
+        unattributed=unattributed,
         sources=sources,
         findings=found,
         log_records=log,
@@ -308,16 +333,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     root = _open_state()
     results = run_selftest(root)
     sources = enumerate_sources(_roots(args))
-    raw_events, rejected = state.read_events_counted(root)
-    events, malformed = split_records(raw_events)
-    malformed += rejected
+    counters, log, malformed, unattributed = _observed(root, args)
     trimmed = root / "trimmed"
     rep = model_report(
         selftest=results,
-        counters=state.read_counters(root),
+        counters=counters,
+        unattributed=unattributed,
         sources=sources,
         findings=[],
-        log_records=[],
+        log_records=log,
         trimmed=trimmed.exists(),
         malformed=malformed,
         **_capability(root, args),
@@ -325,15 +349,18 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"State directory: {escape(str(root))}")
     _print_selftest(results)
     _print_coverage(rep)
+    for message in (NOTHING_OBSERVED, UNATTRIBUTED_OBSERVATIONS):
+        if message in rep["messages"]:
+            print(f"  {message}")
     gaps: dict[str, int] = {}
-    for e in events:
-        if e.get("finding_id") is None and isinstance(e.get("reason"), str):
+    for e in log:
+        if is_gap(e):
             gaps[e["reason"]] = gaps.get(e["reason"], 0) + 1
     print("Gap records by reason:" if gaps else "Gap records: none")
     for reason, n in sorted(gaps.items()):
         print(f"  {escape(reason)}: {n}")
     highs = sorted(
-        {i["finding_id"] for e in events if (i := log_finding(e)) and i["severity"] == "high"}
+        {i["finding_id"] for e in log if (i := log_finding(e)) and i["severity"] == "high"}
     )
     print(f"Logged high findings: {len(highs)}")
     for fid in highs:
