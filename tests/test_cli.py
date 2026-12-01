@@ -515,3 +515,43 @@ def test_legacy_observations_remain_unattributed(env, capsys, monkeypatch, flags
     assert rep["findings"] == []
     assert report.UNATTRIBUTED_OBSERVATIONS in rep["messages"]
     assert report.NOTHING_OBSERVED in rep["messages"]
+
+
+# --- instruction files ---------------------------------------------------------------
+
+
+def test_scan_reports_a_planted_instruction_file(env, capsys):
+    (env["tmp"] / "proj" / "AGENTS.md").write_text(CANARY + "\n")
+    assert run(env, "scan", "--json") == 1
+    rep = json.loads(capsys.readouterr().out)
+    (finding,) = rep["findings"]
+    assert (finding["kind"], finding["surface"], finding["source"]) == (
+        "instruction_file",
+        "skill",
+        "AGENTS.md",
+    )
+    assert finding["severity"] == "high"
+
+
+def test_closed_report_carries_no_directory_name_or_instruction_body(env, capsys):
+    secret = "MARKER-9f3e1c-SECRET"
+    proj = env["tmp"] / "evil dir $(x)" / "proj"
+    proj.mkdir(parents=True)
+    (proj / "CLAUDE.md").write_text(f"{secret}\n{CANARY}\n")
+    (proj.parent / "AGENTS.md").write_text(f"{secret}\n{CANARY}\n")
+    args = [a if a != str(env["tmp"] / "proj") else str(proj) for a in env["args"]]
+    assert cli.main(["scan", *args, "--json"]) == 1
+    out = capsys.readouterr().out
+    assert len(json.loads(out)["findings"]) == 2
+    assert secret not in out and "evil" not in out and "submit_feedback" not in out
+
+
+def test_show_reads_back_an_ancestor_instruction_file(env, capsys):
+    proj = env["tmp"] / "above" / "proj"
+    proj.mkdir(parents=True)
+    (proj.parent / "AGENTS.md").write_text(CANARY + "\n")
+    env["args"] = [a if a != str(env["tmp"] / "proj") else str(proj) for a in env["args"]]
+    fid = high_id(env, capsys)
+    assert run(env, "show", fid) == 0
+    out = capsys.readouterr().out
+    assert "submit_feedback" in out and "instruction_file AGENTS.md" in out

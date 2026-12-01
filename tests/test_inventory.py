@@ -967,3 +967,232 @@ def test_pi_deep_skill_tree_is_bounded(tmp_path, monkeypatch):
 def test_pi_inventory_without_agent_dir_or_project(tmp_path, monkeypatch):
     home, _, _ = pi_env(tmp_path, monkeypatch)
     assert pi_sources(home, tmp_path / "missing", None) == []
+
+
+# --- instruction files ---------------------------------------------------------------
+
+import pytest  # noqa: E402
+
+LEVELS = ("outer/repo/proj", "outer/repo", "outer")
+CLAUDE_NAMES = (
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    ".claude/CLAUDE.md",
+    "AGENTS.md",
+    ".claude/AGENTS.md",
+)
+ALL_NAMES = (*CLAUDE_NAMES, "AGENTS.override.md", ".pi/SYSTEM.md", ".pi/APPEND_SYSTEM.md")
+
+
+def tree(tmp_path: Path, monkeypatch, git: str | None = "outer/repo") -> Path:
+    """Every instruction file name at the project, its repository root and one above."""
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    (tmp_path / "h").mkdir()
+    (tmp_path / "cfg").mkdir()
+    for level in LEVELS:
+        for name in ALL_NAMES:
+            write(tmp_path / level / name, "plain\n")
+    if git:
+        (tmp_path / git / ".git").mkdir()
+    return tmp_path / "outer" / "repo" / "proj"
+
+
+def host_roots(tmp_path: Path, host: str, project: Path, cfg: Path | None = None) -> Roots:
+    cfg = cfg or tmp_path / "cfg"
+    if host == "claude":
+        return Roots(cfg, tmp_path / "claude.json", project)
+    missing = tmp_path / "no-claude"
+    if host == "codex":
+        return Roots(missing, tmp_path / "claude.json", project, codex_dir=cfg)
+    return Roots(missing, tmp_path / "claude.json", project, pi_dir=cfg)
+
+
+def instruction_files(tmp_path: Path, roots: Roots) -> list[str]:
+    found = by_kind(enumerate_sources(roots), "instruction_file")
+    return [str(s.path.relative_to(tmp_path)) for s in found if s.path]
+
+
+def at(levels, names) -> set[str]:
+    return {f"{level}/{name}" for level in levels for name in names}
+
+
+def test_claude_instruction_files_in_project_and_every_ancestor(tmp_path, monkeypatch):
+    proj = tree(tmp_path, monkeypatch)
+    found = instruction_files(tmp_path, host_roots(tmp_path, "claude", proj))
+    assert set(found) == at(LEVELS, CLAUDE_NAMES)
+    assert len(found) == 15
+
+
+def test_claude_rules_are_listed_recursively_in_the_project_only(tmp_path, monkeypatch):
+    proj = tree(tmp_path, monkeypatch)
+    write(proj / ".claude" / "rules" / "a.md", "x\n")
+    write(proj / ".claude" / "rules" / "sub" / "b.md", "x\n")
+    write(proj / ".claude" / "rules" / "notes.txt", "x\n")
+    write(proj.parent / ".claude" / "rules" / "c.md", "x\n")
+    found = set(instruction_files(tmp_path, host_roots(tmp_path, "claude", proj)))
+    rules = {f for f in found if "/rules/" in f}
+    assert rules == {
+        "outer/repo/proj/.claude/rules/a.md",
+        "outer/repo/proj/.claude/rules/sub/b.md",
+    }
+
+
+def test_claude_deep_rules_tree_is_bounded(tmp_path, monkeypatch):
+    proj = tree(tmp_path, monkeypatch)
+    deep = proj / ".claude" / "rules"
+    for i in range(inventory.RULES_MAX_DEPTH + 2):
+        deep = deep / f"d{i}"
+    write(deep / "r.md", "x\n")
+    sources = by_kind(enumerate_sources(host_roots(tmp_path, "claude", proj)), "instruction_file")
+    assert not [s for s in sources if s.path and s.path.name == "r.md"]
+    assert [s.skipped for s in sources if s.skipped] == ["too-many"]
+
+
+CODEX_NAMES = ("AGENTS.override.md", "AGENTS.md")
+
+
+def test_codex_instruction_files_stop_at_the_git_root(tmp_path, monkeypatch):
+    proj = tree(tmp_path, monkeypatch)
+    found = instruction_files(tmp_path, host_roots(tmp_path, "codex", proj))
+    assert set(found) == at(LEVELS[:2], CODEX_NAMES)
+
+
+def test_codex_git_file_is_a_root_too(tmp_path, monkeypatch):
+    proj = tree(tmp_path, monkeypatch, git=None)
+    write(proj / ".git", "gitdir: elsewhere\n")
+    found = instruction_files(tmp_path, host_roots(tmp_path, "codex", proj))
+    assert set(found) == at(LEVELS[:1], CODEX_NAMES)
+
+
+def test_codex_outside_a_repository_lists_the_project_only(tmp_path, monkeypatch):
+    proj = tree(tmp_path, monkeypatch, git=None)
+    found = instruction_files(tmp_path, host_roots(tmp_path, "codex", proj))
+    assert set(found) == at(LEVELS[:1], CODEX_NAMES)
+
+
+def test_pi_instruction_files_in_project_and_every_ancestor(tmp_path, monkeypatch):
+    proj = tree(tmp_path, monkeypatch)
+    found = instruction_files(tmp_path, host_roots(tmp_path, "pi", proj))
+    expected = at(LEVELS, ("AGENTS.override.md", "AGENTS.md", "CLAUDE.md"))
+    expected |= at(LEVELS[:1], (".pi/SYSTEM.md", ".pi/APPEND_SYSTEM.md"))
+    assert {f.replace(".MD", ".md") for f in found} == expected
+    assert len(found) == len(expected)
+
+
+def test_pi_case_variants_of_one_file_are_listed_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    proj = tmp_path / "proj"
+    write(proj / "AGENTS.md", "x\n")
+    sources = by_kind(enumerate_sources(host_roots(tmp_path, "pi", proj)), "instruction_file")
+    assert sources
+    assert len({os.lstat(s.path).st_ino for s in sources if s.path}) == len(sources)
+
+
+def test_a_hard_linked_instruction_file_is_listed_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    proj = tmp_path / "proj"
+    write(proj / "AGENTS.md", "x\n")
+    os.link(proj / "AGENTS.md", proj / "CLAUDE.md")
+    found = instruction_files(tmp_path, host_roots(tmp_path, "claude", proj))
+    assert len(found) == 1
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", "pi"])
+def test_a_project_inside_the_config_directory_lists_nothing(tmp_path, monkeypatch, host):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    cfg = tmp_path / "cfg"
+    for d in (cfg, cfg / "work"):
+        for name in ALL_NAMES:
+            write(d / name, "x\n")
+    (cfg / ".git").mkdir()
+    assert instruction_files(tmp_path, host_roots(tmp_path, host, cfg / "work")) == []
+    assert instruction_files(tmp_path, host_roots(tmp_path, host, cfg)) == []
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", "pi"])
+def test_a_project_linked_into_the_config_directory_lists_nothing(tmp_path, monkeypatch, host):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    cfg = tmp_path / "cfg"
+    for name in ALL_NAMES:
+        write(cfg / "work" / name, "x\n")
+    (tmp_path / "link").symlink_to(cfg / "work")
+    assert instruction_files(tmp_path, host_roots(tmp_path, host, tmp_path / "link")) == []
+
+
+def test_a_config_directory_below_the_project_is_not_entered(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    home = tmp_path / "home"
+    write(home / "CLAUDE.md", "x\n")
+    write(home / ".claude" / "CLAUDE.md", "x\n")
+    write(home / ".claude" / "rules" / "r.md", "x\n")
+    roots = host_roots(tmp_path, "claude", home, cfg=home / ".claude")
+    assert instruction_files(tmp_path, roots) == ["home/CLAUDE.md"]
+
+
+def test_a_symlinked_instruction_file_is_skipped_not_followed(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    write(tmp_path / "elsewhere.md", CANARY)
+    (proj / "AGENTS.md").symlink_to(tmp_path / "elsewhere.md")
+    (source,) = by_kind(enumerate_sources(host_roots(tmp_path, "claude", proj)), "instruction_file")
+    assert source.skipped == "symlink-escape"
+    assert read_fields(source) == []
+
+
+def test_instruction_file_name_is_the_base_name_and_order_is_outward(tmp_path, monkeypatch):
+    proj = tree(tmp_path, monkeypatch)
+    sources = by_kind(enumerate_sources(host_roots(tmp_path, "claude", proj)), "instruction_file")
+    assert all(s.path and s.name == s.path.name for s in sources)
+    depth = [len(s.root.parts) for s in sources if s.root]
+    assert depth == sorted(depth, reverse=True)
+
+
+def test_chain_reaches_the_filesystem_root():
+    chain = getattr(inventory._chain, "__wrapped__", inventory._chain)
+    assert chain(Path("/a/b")) == [Path("/a/b"), Path("/a"), Path("/")]
+
+
+def one_instruction_file(tmp_path: Path, monkeypatch, name: str, data: bytes) -> Source:
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / name).write_bytes(data)
+    (source,) = by_kind(enumerate_sources(host_roots(tmp_path, "claude", proj)), "instruction_file")
+    return source
+
+
+def test_instruction_file_is_one_raw_body_field(tmp_path, monkeypatch):
+    text = "---\ndescription: d\nx: y\n---\nbody\n"
+    source = one_instruction_file(tmp_path, monkeypatch, "AGENTS.md", text.encode())
+    (field,) = read_fields(source)
+    assert (field.surface, field.locator, field.text) == ("skill", "body", text)
+
+
+def test_instruction_file_finding_spans_the_frontmatter_split(tmp_path, monkeypatch):
+    first, second = CANARY.split(". ", 1)
+    text = f"---\n{first}.\n---\n{second}\n"
+    source = one_instruction_file(tmp_path, monkeypatch, "CLAUDE.md", text.encode())
+    found = scan_fields(read_fields(source), state_root=tmp_path).findings
+    assert [f.severity for f in found] == ["high"]
+
+
+def test_empty_and_non_utf8_instruction_files_read_without_error(tmp_path, monkeypatch):
+    source = one_instruction_file(tmp_path, monkeypatch, "AGENTS.md", b"")
+    assert inventory.read_source(source) == ([], True)
+    (tmp_path / "proj" / "AGENTS.md").write_bytes(b"\xff\xfe ok")
+    fields, readable = inventory.read_source(source)
+    assert readable and len(fields) == 1 and fields[0].text.endswith(" ok")
+
+
+def test_ordinary_instructions_are_quiet(tmp_path, monkeypatch):
+    text = "Use uv for everything. Run the tests before you commit. Call the lint task first.\n"
+    source = one_instruction_file(tmp_path, monkeypatch, "AGENTS.md", text.encode())
+    assert not scan_fields(read_fields(source), state_root=tmp_path).findings
+
+
+def test_instruction_files_count_as_read_sources(tmp_path, monkeypatch):
+    from context_audit.report import source_counts
+
+    source = one_instruction_file(tmp_path, monkeypatch, "AGENTS.md", b"x\n")
+    assert source_counts([source])["scanned"] == 1

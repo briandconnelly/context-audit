@@ -49,7 +49,8 @@ _BLOCK = re.compile(r"^([|>])([+-]?)\d?$")
 @dataclass(frozen=True)
 class Source:
     source_id: str
-    # "skill" | "command" | "agent" | "hook_prompt" | "plugin_file" | "mcp_server" | "extension"
+    # "skill" | "command" | "agent" | "hook_prompt" | "instruction_file" | "plugin_file"
+    # | "mcp_server" | "extension"
     kind: str
     name: str  # as found on disk; third-party text
     path: Path | None
@@ -57,7 +58,9 @@ class Source:
     skipped: str  # "" or a member of SKIP_REASONS
     transport: str = ""  # mcp_server only: "stdio" | "http" | "sse"
     endpoint: str = ""  # mcp_server only: executable base name, or URL scheme and host
-    root: Path | None = None  # trusted top root (claude_dir, project, or claude_json's parent)
+    # trusted top root (claude_dir, project, claude_json's parent, or for an instruction
+    # file the directory it was found in)
+    root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +176,7 @@ class _Walk:
     def __init__(self) -> None:
         self.sources: list[Source] = []
         self.files = 0
+        self.listed: set[tuple[int, int]] = set()  # (device, inode) of instruction files
 
     def add(self, source: Source) -> None:
         if len(self.sources) >= MAX_SOURCES:
@@ -272,6 +276,97 @@ def _components(walk: _Walk, root: Path, base: Path) -> None:
         for entry in walk.entries(root, base / folder, kind):
             if entry.name.endswith(".md"):
                 walk.file(kind, entry.name.removesuffix(".md"), root, base / folder / entry.name)
+
+
+# --- instruction files -------------------------------------------------------------------
+#
+# The files a host loads into the model's context from the project and the directories
+# above it. Each directory searched is a trusted root, and each candidate a fixed relative
+# path below it, read like every other source. Where a host takes only the first name that
+# exists, or chooses by a setting, every name present is listed: over-coverage is the safe
+# direction for an audit. Nothing inside the host's own config directory is listed; that
+# is the owner's text.
+
+RULES_MAX_DEPTH = 8  # directory levels below .claude/rules; deeper is "too-many"
+# Claude Code reads AGENTS.md from 2.1.277, by default only when no CLAUDE.md applies.
+_CLAUDE_INSTRUCTIONS = (
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    ".claude/CLAUDE.md",
+    "AGENTS.md",
+    ".claude/AGENTS.md",
+)
+_CODEX_INSTRUCTIONS = ("AGENTS.override.md", "AGENTS.md")  # codex-rs core/src/agents_md.rs
+# pi 1.7.0 dist/core/resource-loader.js: loadContextFileFromDir, and SYSTEM.md lookup.
+_PI_INSTRUCTIONS = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
+_PI_PROJECT_INSTRUCTIONS = (".pi/SYSTEM.md", ".pi/APPEND_SYSTEM.md")
+
+
+def _chain(project: Path) -> list[Path]:
+    """The project and every directory above it, nearest first."""
+    project = Path(os.path.abspath(project))
+    return [project, *project.parents]
+
+
+def _git_chain(project: Path) -> list[Path]:
+    """`_chain`, ending at the nearest directory that holds .git (a directory, or the
+    file a worktree or submodule has); the project alone when there is none."""
+    chain = _chain(project)
+    for i, d in enumerate(chain):
+        if (d / ".git").exists():
+            return chain[: i + 1]
+    return chain[:1]
+
+
+def _within(path: Path, config: Path) -> bool:
+    """Whether path is config or lies inside it, as written or once the symlinks in the
+    path's directory and in config are resolved."""
+    plain = (os.path.abspath(path), os.path.abspath(config))
+    real = (
+        os.path.join(os.path.realpath(path.parent), path.name),
+        os.path.realpath(config),
+    )
+    return any(p == c or p.startswith(c.rstrip(os.sep) + os.sep) for p, c in (plain, real))
+
+
+def _instruction_file(walk: _Walk, root: Path, rel: Path, config: Path) -> None:
+    """List root/rel unless it is in the config directory or is a file already listed
+    under another name (a case-insensitive volume, or a hard link)."""
+    path = root / rel
+    if _within(path, config):
+        return
+    try:
+        info = os.lstat(path)
+    except OSError:
+        info = None
+    if info is not None:
+        key = (info.st_dev, info.st_ino)
+        if key in walk.listed:
+            return
+        walk.listed.add(key)
+    walk.file("instruction_file", rel.name, root, rel)
+
+
+def _instruction_files(walk: _Walk, dirs: list[Path], names: tuple[str, ...], config: Path) -> None:
+    for d in dirs:
+        for name in names:
+            _instruction_file(walk, d, Path(name), config)
+
+
+def _rules(walk: _Walk, root: Path, rel: Path, config: Path, depth: int = 0) -> None:
+    """Every .md file below root/rel (a project's .claude/rules), as Claude Code finds
+    them. A symlinked directory is recorded as skipped, not followed."""
+    for entry in walk.entries(root, rel, "instruction_file"):
+        below = rel / entry.name
+        if entry.is_dir(follow_symlinks=False):
+            if depth >= RULES_MAX_DEPTH:
+                walk.skip("instruction_file", entry.name, root / below, "too-many")
+            else:
+                _rules(walk, root, below, config, depth + 1)
+        elif entry.is_symlink() and (root / below).is_dir():
+            walk.skip("instruction_file", entry.name, root / below, "symlink-escape")
+        elif entry.name.endswith(".md"):
+            _instruction_file(walk, root, below, config)
 
 
 def _endpoint(server: dict) -> tuple[str, str]:
@@ -469,6 +564,7 @@ def _codex_sources(walk: _Walk, root: Path, project: Path | None) -> None:
     if project is not None and project.is_dir():
         _skills(walk, project, Path(".agents", "skills"))
         _codex_config(walk, project, Path(".codex", "config.toml"), "codex:project")
+        _instruction_files(walk, _git_chain(project), _CODEX_INSTRUCTIONS, root)
 
 
 # --- pi ----------------------------------------------------------------------------------
@@ -479,7 +575,8 @@ def _codex_sources(walk: _Walk, root: Path, project: Path | None) -> None:
 # servers (counted, never started), and packaged resources. Extensions are executable
 # TypeScript or JavaScript: they are listed as skipped with "code-not-scanned", never
 # read. Themes carry no instructions and are not listed. Instruction files (AGENTS.md,
-# SYSTEM.md, ...) are not listed, as for the other hosts.
+# SYSTEM.md, ...) are listed from the project and the directories above it, never from
+# the agent directory; see "instruction files" above.
 #
 # Where pi narrows what it loads (ignore files, per-package filters in settings, `!`, `+`
 # and `-` entries, globs in a package manifest), this lists more, never less:
@@ -951,6 +1048,8 @@ def _pi_sources(walk: _Walk, pi_dir: Path, project: Path | None) -> None:
         _pi_extensions(walk, project, dot / "extensions")
         _mcp_file(walk, project, dot / "mcp.json", "pi:project")
         _pi_settings(walk, project, dot, project)
+        _instruction_files(walk, _chain(project), _PI_INSTRUCTIONS, pi_dir)
+        _instruction_files(walk, [project], _PI_PROJECT_INSTRUCTIONS, pi_dir)
 
 
 def pi_mcp_names(pi_dir: Path, project: Path | None) -> list[str]:
@@ -985,6 +1084,10 @@ def enumerate_sources(roots: Roots) -> list[Source]:
             _skills(walk, roots.project, Path(".claude", "skills"))
             _components(walk, roots.project, Path(".claude"))
             _mcp_file(walk, roots.project, Path(".mcp.json"), "project")
+            config = roots.claude_dir
+            _instruction_files(walk, _chain(roots.project), _CLAUDE_INSTRUCTIONS, config)
+            if not _within(roots.project / ".claude" / "rules", config):
+                _rules(walk, roots.project, Path(".claude", "rules"), config)
     except _Full:
         sid = _source_id("plugin_file", "too-many")
         walk.sources.append(Source(sid, "plugin_file", "", None, "discovered", "too-many"))
@@ -1073,7 +1176,7 @@ def read_source(source: Source, *, max_bytes: int = DEFAULT_MAX_BYTES) -> tuple[
     changed type, or grew past the limit since enumeration)."""
     if source.skipped or source.root is None or source.path is None:
         return [], False
-    if source.kind not in _BODY_SURFACE and source.kind != "hook_prompt":
+    if source.kind not in _BODY_SURFACE and source.kind not in ("hook_prompt", "instruction_file"):
         return [], False
     try:
         data, skipped = _read(source.root, source.path.relative_to(source.root), max_bytes)
@@ -1087,7 +1190,12 @@ def read_source(source: Source, *, max_bytes: int = DEFAULT_MAX_BYTES) -> tuple[
         return [
             Field(sid, "hook_prompt", loc, p, i) for i, (loc, p) in enumerate(prompts or [])
         ], True
-    description, unparsed, body = _split_frontmatter(data.decode("utf-8", errors="replace"))
+    text = data.decode("utf-8", errors="replace")
+    if source.kind == "instruction_file":
+        # A host hands the whole file to the model, so it is one field: read as a skill,
+        # a leading `---` block would be cut out and its lines scanned apart from the rest.
+        return ([Field(sid, "skill", "body", text, 0)] if text else []), True
+    description, unparsed, body = _split_frontmatter(text)
     fields: list[Field] = []
     for surface, locator, text in (
         ("frontmatter", "frontmatter.description", description),
