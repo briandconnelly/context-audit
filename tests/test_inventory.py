@@ -1196,3 +1196,33 @@ def test_instruction_files_count_as_read_sources(tmp_path, monkeypatch):
 
     source = one_instruction_file(tmp_path, monkeypatch, "AGENTS.md", b"x\n")
     assert source_counts([source])["scanned"] == 1
+
+
+def test_a_claude_symlink_does_not_hide_an_ancestor_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    repo = tmp_path / "repo"
+    write(repo / "CLAUDE.md", "x\n")
+    (repo / "sub").mkdir()
+    (repo / "sub" / ".claude").symlink_to("..")
+    sources = by_kind(
+        enumerate_sources(host_roots(tmp_path, "claude", repo / "sub")), "instruction_file"
+    )
+    assert [s.path for s in sources if not s.skipped] == [repo / "CLAUDE.md"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list any directory")
+@pytest.mark.parametrize("host", ["claude", "pi"])
+def test_an_ancestor_that_cannot_be_listed_is_skipped_not_fatal(tmp_path, monkeypatch, host):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    locked = tmp_path / "locked"
+    write(locked / "AGENTS.md", "x\n")
+    write(locked / "proj" / "AGENTS.md", "x\n")
+    locked.chmod(0o311)
+    try:
+        sources = by_kind(
+            enumerate_sources(host_roots(tmp_path, host, locked / "proj")), "instruction_file"
+        )
+    finally:
+        locked.chmod(0o755)
+    assert [s.path for s in sources if not s.skipped] == [locked / "proj" / "AGENTS.md"]
+    assert [(s.path, s.skipped) for s in sources if s.skipped] == [(locked, "not-regular")]

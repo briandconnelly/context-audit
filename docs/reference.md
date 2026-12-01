@@ -186,6 +186,7 @@ Each host loads instruction files into the model's context from the project and 
 - Each file is scanned on its own. A directive split across two files is not joined, though the host gives the model both.
 - A symlinked instruction file, or one below a symlinked `.claude` or `.pi` directory, is counted as skipped (`symlink-escape`) and not followed, though a host may follow it.
   A file over 1,000,000 bytes is skipped as `too-large`.
+- A directory above the project that cannot be opened is counted as one skipped source (`not-regular`); what it holds is unknown, though a host may still read a file in it by name.
 - Two names for one file, on a volume that ignores case or through a hard link, are listed once.
 - In the closed report a finding's `source` is the file's name, such as `AGENTS.md`, without its directory; `show` prints the path.
 

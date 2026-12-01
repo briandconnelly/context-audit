@@ -329,18 +329,29 @@ def _within(path: Path, config: Path) -> bool:
     return any(p == c or p.startswith(c.rstrip(os.sep) + os.sep) for p, c in (plain, real))
 
 
+def _entry_key(root: Path, rel: Path) -> tuple[int, int] | None:
+    """(device, inode) of root/rel when it is a regular file reached without following a
+    symlink below root, else None. The root itself failing to open raises OSError."""
+    try:
+        parent = _open_dir(root, rel.parent)
+    except (_Absent, _Skip, FileNotFoundError):
+        return None
+    try:
+        info = os.stat(rel.name, dir_fd=parent, follow_symlinks=False)
+    except OSError:
+        return None
+    finally:
+        os.close(parent)
+    return (info.st_dev, info.st_ino) if stat.S_ISREG(info.st_mode) else None
+
+
 def _instruction_file(walk: _Walk, root: Path, rel: Path, config: Path) -> None:
     """List root/rel unless it is in the config directory or is a file already listed
     under another name (a case-insensitive volume, or a hard link)."""
-    path = root / rel
-    if _within(path, config):
+    if _within(root / rel, config):
         return
-    try:
-        info = os.lstat(path)
-    except OSError:
-        info = None
-    if info is not None:
-        key = (info.st_dev, info.st_ino)
+    key = _entry_key(root, rel)
+    if key is not None:
         if key in walk.listed:
             return
         walk.listed.add(key)
@@ -349,8 +360,14 @@ def _instruction_file(walk: _Walk, root: Path, rel: Path, config: Path) -> None:
 
 def _instruction_files(walk: _Walk, dirs: list[Path], names: tuple[str, ...], config: Path) -> None:
     for d in dirs:
-        for name in names:
-            _instruction_file(walk, d, Path(name), config)
+        try:
+            for name in names:
+                _instruction_file(walk, d, Path(name), config)
+        except OSError:
+            # The directory cannot be opened (search-only, say), so what it holds is
+            # unknown, though a host may still read a file in it by name: one skip for it.
+            if not _within(d, config):
+                walk.skip("instruction_file", "", d, "not-regular")
 
 
 def _rules(walk: _Walk, root: Path, rel: Path, config: Path, depth: int = 0) -> None:
