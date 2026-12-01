@@ -1226,3 +1226,50 @@ def test_an_ancestor_that_cannot_be_listed_is_skipped_not_fatal(tmp_path, monkey
         locked.chmod(0o755)
     assert [s.path for s in sources if not s.skipped] == [locked / "proj" / "AGENTS.md"]
     assert [(s.path, s.skipped) for s in sources if s.skipped] == [(locked, "not-regular")]
+
+
+@pytest.fixture
+def unsearchable(tmp_path):
+    """A path below a directory that cannot be searched; stat-ing it is a PermissionError."""
+    locked = tmp_path / "sealed"
+    (locked / "t").mkdir(parents=True)
+    locked.chmod(0o000)
+    yield locked / "t" / "x"
+    locked.chmod(0o755)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can search any directory")
+def test_codex_git_marker_that_cannot_be_followed_does_not_abort(
+    tmp_path, monkeypatch, unsearchable
+):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    proj = tmp_path / "outer" / "proj"
+    write(proj / "AGENTS.md", "x\n")
+    write(tmp_path / "outer" / "AGENTS.md", "x\n")
+    (proj / ".git").symlink_to(unsearchable)
+    found = instruction_files(tmp_path, host_roots(tmp_path, "codex", proj))
+    assert found == ["outer/proj/AGENTS.md"]  # a .git entry of any kind marks the root
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can search any directory")
+def test_a_rules_symlink_that_cannot_be_followed_does_not_abort(
+    tmp_path, monkeypatch, unsearchable
+):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    proj = tmp_path / "proj"
+    write(proj / ".claude" / "rules" / "a.md", "x\n")
+    (proj / ".claude" / "rules" / "more").symlink_to(unsearchable)
+    found = instruction_files(tmp_path, host_roots(tmp_path, "claude", proj))
+    assert "proj/.claude/rules/a.md" in found
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", "pi"])
+def test_a_project_path_with_dotdot_through_a_symlink_is_resolved(tmp_path, monkeypatch, host):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    write(tmp_path / "other" / "repo" / "AGENTS.md", "x\n")
+    (tmp_path / "other" / "child").mkdir()
+    write(tmp_path / "work" / "repo" / "AGENTS.md", "decoy\n")
+    (tmp_path / "work" / "link").symlink_to(tmp_path / "other" / "child")
+    proj = tmp_path / "work" / "link" / ".." / "repo"
+    found = instruction_files(tmp_path, host_roots(tmp_path, host, proj))
+    assert found == ["other/repo/AGENTS.md"]

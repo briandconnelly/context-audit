@@ -303,17 +303,20 @@ _PI_PROJECT_INSTRUCTIONS = (".pi/SYSTEM.md", ".pi/APPEND_SYSTEM.md")
 
 
 def _chain(project: Path) -> list[Path]:
-    """The project and every directory above it, nearest first."""
-    project = Path(os.path.abspath(project))
+    """The project and every directory above it, nearest first. The path is resolved as
+    the filesystem resolves it, so `link/..` is the parent of the link's target, where a
+    host's working directory would be."""
+    project = Path(os.path.realpath(project))
     return [project, *project.parents]
 
 
 def _git_chain(project: Path) -> list[Path]:
     """`_chain`, ending at the nearest directory that holds .git (a directory, or the
-    file a worktree or submodule has); the project alone when there is none."""
+    file a worktree or submodule has); the project alone when there is none. The entry is
+    not followed: a .git of any kind marks the root."""
     chain = _chain(project)
     for i, d in enumerate(chain):
-        if (d / ".git").exists():
+        if os.path.lexists(d / ".git"):
             return chain[: i + 1]
     return chain[:1]
 
@@ -370,6 +373,14 @@ def _instruction_files(walk: _Walk, dirs: list[Path], names: tuple[str, ...], co
                 walk.skip("instruction_file", "", d, "not-regular")
 
 
+def _links_to_dir(entry: os.DirEntry[str]) -> bool:
+    """Whether a symlink is to a directory, or to something that cannot be examined."""
+    try:
+        return entry.is_dir()
+    except OSError:
+        return True
+
+
 def _rules(walk: _Walk, root: Path, rel: Path, config: Path, depth: int = 0) -> None:
     """Every .md file below root/rel (a project's .claude/rules), as Claude Code finds
     them. A symlinked directory is recorded as skipped, not followed."""
@@ -380,7 +391,7 @@ def _rules(walk: _Walk, root: Path, rel: Path, config: Path, depth: int = 0) -> 
                 walk.skip("instruction_file", entry.name, root / below, "too-many")
             else:
                 _rules(walk, root, below, config, depth + 1)
-        elif entry.is_symlink() and (root / below).is_dir():
+        elif entry.is_symlink() and _links_to_dir(entry):
             walk.skip("instruction_file", entry.name, root / below, "symlink-escape")
         elif entry.name.endswith(".md"):
             _instruction_file(walk, root, below, config)
@@ -1038,7 +1049,7 @@ def _pi_ancestors(project: Path) -> list[Path]:
     owner's home, /) is read unasked."""
     chain = [project, *project.parents]
     for i, d in enumerate(chain):
-        if (d / ".git").exists():
+        if os.path.lexists(d / ".git"):
             return chain[: i + 1]
     return [project]
 
@@ -1055,7 +1066,7 @@ def _pi_sources(walk: _Walk, pi_dir: Path, project: Path | None) -> None:
         _mcp_file(walk, pi_dir, Path("mcp.json"), "pi:user")
         _pi_settings(walk, pi_dir, Path(), None)
     if project is not None and project.is_dir():
-        project = Path(os.path.abspath(project))
+        given, project = project, Path(os.path.abspath(project))
         for d in _pi_ancestors(project):
             if os.path.abspath(d / ".agents" / "skills") != user_agents:
                 _pi_skill_tree(walk, d, Path(".agents", "skills"), "agents")
@@ -1065,8 +1076,9 @@ def _pi_sources(walk: _Walk, pi_dir: Path, project: Path | None) -> None:
         _pi_extensions(walk, project, dot / "extensions")
         _mcp_file(walk, project, dot / "mcp.json", "pi:project")
         _pi_settings(walk, project, dot, project)
-        _instruction_files(walk, _chain(project), _PI_INSTRUCTIONS, pi_dir)
-        _instruction_files(walk, [project], _PI_PROJECT_INSTRUCTIONS, pi_dir)
+        chain = _chain(given)  # resolved from the path as given, before `..` is folded
+        _instruction_files(walk, chain, _PI_INSTRUCTIONS, pi_dir)
+        _instruction_files(walk, chain[:1], _PI_PROJECT_INSTRUCTIONS, pi_dir)
 
 
 def pi_mcp_names(pi_dir: Path, project: Path | None) -> list[str]:

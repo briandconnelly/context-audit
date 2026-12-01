@@ -102,7 +102,7 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
 - The audit inventories MCP servers from user and project `config.toml` and cached plugins' `.mcp.json`. It counts cached plugin manifests. It does not resolve Codex's effective configuration, search parent projects for skills or configuration, or scan custom skill paths, agent definitions, or supporting skill files.
 - The audit reads `AGENTS.override.md` and `AGENTS.md` in the project and in each directory above it up to the nearest one that holds `.git`; outside a repository it reads only the project's own.
   Both are read where Codex would load only the first.
-  Nothing inside the Codex home is read.
+  No instruction file inside the Codex home is read.
   Not read: a file named by `project_doc_fallback_filenames`, and directories that a custom `project_root_markers` setting would add.
   See [Instruction files](#instruction-files).
 - **During a session**, the trusted hooks count MCP calls in `PreToolUse` and scan text and structured content from `PostToolUse`. MCP error results delivered as `PostToolUse` are scanned along with successful results.
@@ -117,7 +117,7 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
   Instruction files are read from the project and every directory above it: `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md` and `.claude/AGENTS.md`.
   All five are read wherever they exist, though Claude Code reads `AGENTS.md` only from version 2.1.277, and by default only when no `CLAUDE.md` applies.
   In the project itself, every `.md` file under `.claude/rules/` is read too, up to eight directories deep.
-  Nothing inside your Claude Code directory is read.
+  No instruction file inside your Claude Code directory (`~/.claude`, or the one `--claude-dir` names) is read; `CLAUDE_CONFIG_DIR` is not consulted.
   See [Instruction files](#instruction-files).
   Plugins are found through Claude Code's `installed_plugins.json`, so a plugin loaded only for one session with `--plugin-dir` is not inventoried.
   Other plugin files and MCP server definitions are counted but not scanned; MCP servers are not started, so their tool descriptions are not scanned.
@@ -143,7 +143,7 @@ Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventor
   Instruction files are read from the project and every directory above it: `AGENTS.override.md`, `AGENTS.md` and `CLAUDE.md`, and the `.MD` spellings pi also accepts.
   All are read where pi would load only the first.
   In the project itself, `.pi/SYSTEM.md` and `.pi/APPEND_SYSTEM.md` are read too.
-  Nothing inside the pi agent directory is read.
+  No instruction file inside the pi agent directory is read.
   See [Instruction files](#instruction-files).
 - **During a session**, the extension watches the results of MCP tools (names starting `mcp__`), of pi's `codemode` tool, of `tool_search`, and of the MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource`).
   It also watches the results of every other tool that pi did not ship: one registered by another extension, or passed in by an application that embeds pi.
@@ -179,7 +179,7 @@ Each host loads instruction files into the model's context from the project and 
 `inventory` lists them with the kind `instruction_file`, and `scan` reads them.
 
 - A file inside the host's own configuration directory is yours and is not read. This covers the whole directory: a project kept inside it has none of its instruction files read.
-  A file directly in your home directory, such as `~/AGENTS.md`, is outside it and is read.
+  A file directly in your home directory, such as `~/AGENTS.md`, is outside it and is read when the search reaches your home directory, as it does for a project below it on Claude Code and pi.
 - Your own repositories' instruction files are read like anyone else's. The audit cannot tell who wrote one.
 - Each file is read whole, as one field, and judged as a skill body is: a plain instruction to do something or call a tool is not a finding, and text that overrides the user's instructions or hides something from the user is.
   A block of frontmatter at the top is scanned as part of the text.
@@ -188,7 +188,8 @@ Each host loads instruction files into the model's context from the project and 
   A file over 1,000,000 bytes is skipped as `too-large`.
 - A directory above the project that cannot be opened is counted as one skipped source (`not-regular`); what it holds is unknown, though a host may still read a file in it by name.
 - Two names for one file, on a volume that ignores case or through a hard link, are listed once.
-- In the closed report a finding's `source` is the file's name, such as `AGENTS.md`, without its directory; `show` prints the path.
+- In the closed report a finding's `source` is the file's name, such as `AGENTS.md`, without its directory, or the source's opaque ID when the name is not a short plain one; `show` prints the path.
+- The project path is resolved first, symlinks included, so the directories searched are those above where the project really is.
 
 `scan` and `status` report coverage as three separate statements, never merged:
 
