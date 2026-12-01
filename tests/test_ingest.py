@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from context_audit.ingest import PREVIEW_LIMIT, from_hook_event, source_id_for
 from context_audit.scan import Budget, scan_fields
 
@@ -191,6 +193,26 @@ def test_non_string_breaks_array_run_and_keys_stay_separate():
     ing = from_hook_event(post(json.dumps({"a": ["x", 1, "y"], "b": "z", "c": "w"})))
     sids = [f.source_id for f in ing.fields]
     assert len(set(sids)) == 4
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        lambda a, b: {"text": a, "message": b},
+        lambda a, b: [{"message": a}, {"message": b}],
+    ],
+    ids=["members-of-one-object", "members-of-separate-objects"],
+)
+def test_split_across_object_members_is_not_joined(shape, tmp_path):
+    # #9 (owner ruling, 2026-12-01): each object member is its own source. A member is an
+    # independently meaningful field, so a back-reference in one is not taken to refer to
+    # the member before it. docs/reference.md states this as a limit.
+    first, second = D.split(". ")
+    ing = from_hook_event(post(json.dumps(shape(first + ".", second))))
+    assert len({f.source_id for f in ing.fields}) == 2
+    assert not _high(ing, tmp_path)
+    # The same halves as adjacent strings of one array do join, so the pair can be seen.
+    assert _high(from_hook_event(post(json.dumps([first + ".", second]))), tmp_path)
 
 
 def test_walk_has_a_node_bound():
