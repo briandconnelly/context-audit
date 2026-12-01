@@ -14,7 +14,7 @@ On a high finding, Claude Code and Codex also give the model a fixed note about 
 
 ## What it does
 
-- **Audits what's installed.** It scans your skills, commands, agents, and plugin hook prompts, then reports what it found and what it couldn't check.
+- **Audits what's installed.** It scans your skills, commands, agents, and plugin hook prompts, and the instruction files (`AGENTS.md`, `CLAUDE.md`) in your project and the directories above it, then reports what it found and what it couldn't check.
 - **Watches MCP tool results as they arrive**, and in pi the results of other extensions' tools. When a result looks like it is steering the agent, it adds a short on-screen warning with an ID to investigate. The result itself still reaches the agent unchanged.
 - **Keeps flagged text out of its own reports.** Its reports and warnings carry IDs and labels, not the flagged passages, so you look at the evidence yourself, in your own terminal.
 

@@ -1,6 +1,6 @@
 ---
 name: auditing-third-party-context
-description: Use when the owner asks to audit installed skills, plugins, or MCP servers for injected or unexpected instructions.
+description: Use when the owner asks to audit installed skills, plugins, or MCP servers, or a project's instruction files such as AGENTS.md or CLAUDE.md, for injected or unexpected instructions.
 ---
 
 # Auditing third-party context

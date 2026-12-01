@@ -29,7 +29,7 @@ TOOL_SURFACES = {
     "PostToolUseFailure": "tool_error",
     "ToolMetadata": "tool_metadata",
 }
-READ_KINDS = frozenset({"skill", "command", "agent", "hook_prompt"})
+READ_KINDS = frozenset({"skill", "command", "agent", "hook_prompt", "instruction_file"})
 
 # Probed behaviours; `context_audit.receipts` gives each a status from the probe's receipts.
 CAPABILITY_BEHAVIOURS = (
