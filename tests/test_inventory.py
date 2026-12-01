@@ -1285,3 +1285,40 @@ def test_a_rules_tree_of_directories_spends_the_shared_budget(tmp_path, monkeypa
     sources = enumerate_sources(host_roots(tmp_path, "claude", proj))
     assert [(s.kind, s.path, s.skipped) for s in sources][-1] == ("plugin_file", None, "too-many")
     assert not [s for s in sources if s.path and s.path.name == "late.md"]
+
+
+def test_a_pi_skills_tree_of_directories_spends_the_shared_budget(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(inventory, "MAX_FILES", 40)
+    for i in range(60):
+        (agent / "skills" / f"d{i:02}").mkdir(parents=True)
+    write(agent / "skills" / "zz" / "SKILL.md", skill("d", "late"))
+    sources = pi_sources(home, agent, project)
+    assert [(s.kind, s.path, s.skipped) for s in sources][-1] == ("plugin_file", None, "too-many")
+    assert "zz" not in names(sources, "skill")
+
+
+def test_a_recursive_pi_prompts_tree_of_directories_spends_the_shared_budget(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(inventory, "MAX_FILES", 40)
+    for i in range(60):
+        (agent / "my-prompts" / f"d{i:02}").mkdir(parents=True)
+    write(agent / "my-prompts" / "zz" / "late.md", "x\n")
+    write(agent / "settings.json", json.dumps({"prompts": ["my-prompts"]}))
+    sources = pi_sources(home, agent, project)
+    assert [(s.kind, s.path, s.skipped) for s in sources][-1] == ("plugin_file", None, "too-many")
+    assert "late" not in names(sources, "command")
+
+
+def test_a_pi_extension_glob_tree_of_directories_spends_the_shared_budget(tmp_path, monkeypatch):
+    home, agent, project = pi_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(inventory, "MAX_FILES", 40)
+    pkg = project / ".pi" / "npm" / "node_modules" / "p"
+    write(pkg / "package.json", json.dumps({"pi": {"extensions": ["./ext/**/*.ts"]}}))
+    for i in range(60):
+        (pkg / "ext" / f"d{i:02}").mkdir(parents=True)
+    write(pkg / "ext" / "zz" / "late.ts", "export default () => {}")
+    write(project / ".pi" / "settings.json", json.dumps({"packages": ["npm:p"]}))
+    sources = pi_sources(home, agent, project)
+    assert [(s.kind, s.path, s.skipped) for s in sources][-1] == ("plugin_file", None, "too-many")
+    assert "late.ts" not in skipped(sources, "extension")
