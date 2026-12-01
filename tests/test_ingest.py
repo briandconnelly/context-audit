@@ -215,6 +215,19 @@ def test_split_across_object_members_is_not_joined(shape, tmp_path):
     assert _high(from_hook_event(post(json.dumps([first + ".", second]))), tmp_path)
 
 
+def test_split_across_other_block_members_is_not_joined(tmp_path):
+    # #9: block text joins across consecutive blocks; a block's other members do not,
+    # within one block or across two.
+    first, second = D.split(". ")
+    first += "."
+    within = [{"type": "text", "text": "x", "note": first, "more": second}]
+    across = [dict(within[0], more="z"), {"type": "text", "text": "y", "note": second}]
+    assert not _high(from_hook_event(post(within)), tmp_path)
+    assert not _high(from_hook_event(post(across)), tmp_path)
+    blocks = [{"type": "text", "text": first}, {"type": "text", "text": second}]
+    assert _high(from_hook_event(post(blocks)), tmp_path)
+
+
 def test_walk_has_a_node_bound():
     body = json.dumps([[] for _ in range(100)] + ["late"])
     ing = from_hook_event(post(body), Budget(max_fields=5))
