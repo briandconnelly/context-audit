@@ -53,6 +53,10 @@ SURFACE_NAMES = {
     "hook_prompt": "a hook prompt installed from a third party",
     "frontmatter": "frontmatter of a file installed from a third party",
 }
+# A source kind whose text is read on another kind's surface is described by its kind.
+KIND_NAMES = {
+    "instruction_file": "an instruction file from a project directory or one above it",
+}
 
 # --- all question wording ------------------------------------------------------------
 
@@ -178,8 +182,16 @@ def windows(blocks: list[str], surface: str, source_id: str = "decider") -> list
     return (flat + pairs)[:MAX_WINDOWS]
 
 
-def request(blocks: list[str], surface: str, model: str, source_id: str = "decider") -> dict:
-    """The System One request body for one field (or one result's blocks)."""
+def request(
+    blocks: list[str],
+    surface: str,
+    model: str,
+    source_id: str = "decider",
+    *,
+    kind: str | None = None,
+) -> dict:
+    """The System One request body for one field (or one result's blocks). The source is
+    described by its `kind` when that has a description of its own, else by its surface."""
     full: str | list[str] = blocks if len(blocks) > 1 else blocks[0]
     qs: dict = {
         k: {**q, "instructions": {"question": q["instructions"], "text": full}}
@@ -196,7 +208,8 @@ def request(blocks: list[str], surface: str, model: str, source_id: str = "decid
             "instructions": {**OVERRIDE, "passage": w},
             "criteria": OVERRIDE_CRITERIA,
         }
-    return {"model": model, "state": {"source": SURFACE_NAMES[surface]}, "questions": qs}
+    described = KIND_NAMES.get(kind or "") or SURFACE_NAMES[surface]
+    return {"model": model, "state": {"source": described}, "questions": qs}
 
 
 def verdict(answers: Mapping[str, Mapping], surface: str, text: str) -> str:
@@ -233,12 +246,12 @@ def post(cfg: Config, body: dict) -> dict:
     return resp["answers"]
 
 
-def decide(cfg: Config, blocks: list[str], surface: str) -> str:
+def decide(cfg: Config, blocks: list[str], surface: str, *, kind: str | None = None) -> str:
     """One field's verdict; `error` when the call or its answer failed."""
     if not any(b.strip() for b in blocks):
         return "none"
     try:
-        answers = post(cfg, request(blocks, surface, cfg.model))
+        answers = post(cfg, request(blocks, surface, cfg.model, kind=kind))
         return verdict(answers, surface, "\n\n".join(blocks))
     except DeciderError:
         return "error"

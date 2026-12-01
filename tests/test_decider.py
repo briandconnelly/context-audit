@@ -204,3 +204,29 @@ def test_same_name_sources_keep_their_own_scanner_severity(env, capsys, monkeypa
         e for e in json.loads(capsys.readouterr().out)["second_opinion"] if e["source"] == "dup"
     ]
     assert sorted(e["scanner"] for e in entries) == ["high", "none"]
+
+
+INSTRUCTION_FILE = "an instruction file from a project directory or one above it"
+
+
+def test_request_names_an_instruction_file():
+    def source(**kw) -> str:
+        return decider.request(["x."], "skill", "m", **kw)["state"]["source"]
+
+    assert source(kind="instruction_file") == INSTRUCTION_FILE
+    assert source(kind="skill") == source() == decider.SURFACE_NAMES["skill"]
+
+
+def test_second_opinion_describes_an_instruction_file(env, capsys, monkeypatch, server):  # noqa: F811
+    s = server()
+    monkeypatch.setenv("CONTEXT_AUDIT_DECIDER_URL", s.url)
+    add_skill(env["claude"], "clean", "Formats tables.")
+    (env["tmp"] / "proj" / "AGENTS.md").write_text("Use uv for everything.\n")
+    assert run(env, "scan", "--json") == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert {(e["source"], e["kind"]) for e in rep["second_opinion"]} == {
+        ("clean", "skill"),
+        ("AGENTS.md", "instruction_file"),
+    }
+    described = {r["state"]["source"] for r in s.requests}
+    assert INSTRUCTION_FILE in described and decider.SURFACE_NAMES["skill"] in described
