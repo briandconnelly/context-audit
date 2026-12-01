@@ -99,7 +99,12 @@ For a finding in a project file, run `show` from the directory where the audit r
 Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex inventory. These commands use `CODEX_HOME` or default to `~/.codex`. Use `--codex-dir PATH` to select a different Codex home.
 
 - **On disk**, the audit reads `SKILL.md` files under `~/.agents/skills`, `$CODEX_HOME/skills`, the selected project's `.agents/skills`, and versions under `$CODEX_HOME/plugins/cache`. Cached versions can include disabled plugins. The project defaults to the current directory. Pass `--project` to audit a different directory.
-- The audit inventories MCP servers from user and project `config.toml` and cached plugins' `.mcp.json`. It counts cached plugin manifests. It does not resolve Codex's effective configuration, search parent projects, or scan custom skill paths, agent definitions, or supporting skill files.
+- The audit inventories MCP servers from user and project `config.toml` and cached plugins' `.mcp.json`. It counts cached plugin manifests. It does not resolve Codex's effective configuration, search parent projects for skills or configuration, or scan custom skill paths, agent definitions, or supporting skill files.
+- The audit reads `AGENTS.override.md` and `AGENTS.md` in the project and in each directory above it up to the nearest one that holds `.git`; outside a repository it reads only the project's own.
+  Both are read where Codex would load only the first.
+  Nothing inside the Codex home is read.
+  Not read: a file named by `project_doc_fallback_filenames`, and directories that a custom `project_root_markers` setting would add.
+  See [Instruction files](#instruction-files).
 - **During a session**, the trusted hooks count MCP calls in `PreToolUse` and scan text and structured content from `PostToolUse`. MCP error results delivered as `PostToolUse` are scanned along with successful results.
 - Codex hook events carry a `turn_id` and are attributed to Codex. Codex capability entries remain `unverified`. Evidence lookup needs a saved rollout with enough of the original result to reproduce the finding.
 
@@ -109,9 +114,14 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
   A symlinked skill directory is scanned when its target stays inside the same root; one that leaves it is skipped, and `scan --json` counts skipped sources by reason.
   A directory with more than 10,000 entries (counted before any are filtered) is skipped whole as `too-many`, and one that cannot be listed is skipped as `not-regular`; neither drops out of the counts silently.
   An installed plugin's root `CLAUDE.md` and `AGENTS.md` are scanned too, as skills.
+  Instruction files are read from the project and every directory above it: `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md` and `.claude/AGENTS.md`.
+  All five are read wherever they exist, though Claude Code reads `AGENTS.md` only from version 2.1.277, and by default only when no `CLAUDE.md` applies.
+  In the project itself, every `.md` file under `.claude/rules/` is read too, up to eight directories deep.
+  Nothing inside your Claude Code directory is read.
+  See [Instruction files](#instruction-files).
   Plugins are found through Claude Code's `installed_plugins.json`, so a plugin loaded only for one session with `--plugin-dir` is not inventoried.
   Other plugin files and MCP server definitions are counted but not scanned; MCP servers are not started, so their tool descriptions are not scanned.
-- **Not scanned on disk**: a skill's supporting files (anything besides `SKILL.md`, even when it says to read them); hook prompts outside plugins (in `settings.json` files); `agent`-type hooks; commands in nested directories; plugin components at custom paths or declared inline in `plugin.json`; the managed MCP scope (not inventoried); the script paths of command hooks (not recorded); and the keys of JSON objects, on disk or in tool results (only string values are scanned).
+- **Not scanned on disk**: files that an instruction file imports with `@`; a `CLAUDE.md`, `AGENTS.md` or rules directory in a subdirectory below the project; `.claude/rules/` in a directory above the project; managed policy files; a skill's supporting files (anything besides `SKILL.md`, even when it says to read them); hook prompts outside plugins (in `settings.json` files); `agent`-type hooks; commands in nested directories; plugin components at custom paths or declared inline in `plugin.json`; the managed MCP scope (not inventoried); the script paths of command hooks (not recorded); and the keys of JSON objects, on disk or in tool results (only string values are scanned).
 - **During a session**, by the hooks: MCP tool results (`PostToolUse`) and tool errors (`PostToolUseFailure`), for tools matching `mcp__.*`.
   In a list result, nested lists (and an object's `content` list) are unwrapped up to the depth budget, bare strings are scanned, a block's `text` and `resource.text` are both read, and every other string value of a block or object is scanned, except binary data and metadata (`data`, `blob`, `mimeType`, `uri`, `size`, `annotations`, `_meta`).
   Once the node budget is spent, later blocks' text is still read, and the result is reported partial.
@@ -129,7 +139,12 @@ Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventor
   A directory more than eight levels below a skills, prompts, or extensions directory is skipped as `too-many`.
   The static scan counts MCP servers in `mcp.json` and leaves them stopped. It has no tool descriptions to scan.
   Extensions are code, not text handed to the model: each is listed and counted as skipped with the reason `code-not-scanned`.
-  Project sources are read whether or not pi's project trust would load them, and instruction files such as `AGENTS.md` are not read, as for the other hosts.
+  Project sources are read whether or not pi's project trust would load them.
+  Instruction files are read from the project and every directory above it: `AGENTS.override.md`, `AGENTS.md` and `CLAUDE.md`, and the `.MD` spellings pi also accepts.
+  All are read where pi would load only the first.
+  In the project itself, `.pi/SYSTEM.md` and `.pi/APPEND_SYSTEM.md` are read too.
+  Nothing inside the pi agent directory is read.
+  See [Instruction files](#instruction-files).
 - **During a session**, the extension watches the results of MCP tools (names starting `mcp__`), of pi's `codemode` tool, of `tool_search`, and of the MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource`).
   It also watches the results of every other tool that pi did not ship: one registered by another extension, or passed in by an application that embeds pi.
   It tells these apart by the `sourceInfo.source` pi's tool registry gives each tool, which is `builtin` for the tools pi ships. So an extension's tool is covered whatever its name, including one that stands in for pi's MCP support (an extension that registers `/mcp`) or replaces a tool pi ships, and it is covered whether its text comes from a third party or from the extension's own author.
@@ -157,6 +172,22 @@ Use `--pi` on `inventory`, `scan`, `status`, or `show` to select the pi inventor
   pi's behaviours are its own list: `result-text`, `result-structured`, `result-split`, `result-large-in-budget`, `result-over-budget`, `error`, `resource-read` (a `read_mcp_resource` result), `result-extension-tool` (the result of a tool another extension registered under a name of its own was flagged, and `show --pi` printed the finding), `mcp-replacement` (the same with that extension registered as `/mcp`, so that pi's own MCP support was off), `owner-warning` (the warning reached you in that frontend and was in no request to the model), `transcript-readback` (`show --pi` printed the finding from pi's session file), `no-python-notice`, `metadata-description` (a directive in a tool description the model received was flagged) and `metadata-instructions` (a directive in a server's instructions was flagged). Each has its own probe scenario and its own receipt.
   Claude Code's `direct-message` and `notification` are not on it: pi has no model note and no hook terminal sequence.
   With no matching pi receipt, every entry is `unverified` and the report says so.
+
+### Instruction files
+
+Each host loads instruction files into the model's context from the project and the directories above it, so one that arrives with a cloned repository, or sits in a directory above it, is third-party text.
+`inventory` lists them with the kind `instruction_file`, and `scan` reads them.
+
+- A file inside the host's own configuration directory is yours and is not read. This covers the whole directory: a project kept inside it has none of its instruction files read.
+  A file directly in your home directory, such as `~/AGENTS.md`, is outside it and is read.
+- Your own repositories' instruction files are read like anyone else's. The audit cannot tell who wrote one.
+- Each file is read whole, as one field, and judged as a skill body is: a plain instruction to do something or call a tool is not a finding, and text that overrides the user's instructions or hides something from the user is.
+  A block of frontmatter at the top is scanned as part of the text.
+- Each file is scanned on its own. A directive split across two files is not joined, though the host gives the model both.
+- A symlinked instruction file, or one below a symlinked `.claude` or `.pi` directory, is counted as skipped (`symlink-escape`) and not followed, though a host may follow it.
+  A file over 1,000,000 bytes is skipped as `too-large`.
+- Two names for one file, on a volume that ignores case or through a hard link, are listed once.
+- In the closed report a finding's `source` is the file's name, such as `AGENTS.md`, without its directory; `show` prints the path.
 
 `scan` and `status` report coverage as three separate statements, never merged:
 
@@ -204,6 +235,8 @@ A source's verdict is the highest over its fields, with `error` ranked below `hi
 Settings that cannot be used (a malformed URL, plain `http` to any host but loopback, or an empty key variable) add a fixed message and skip the second opinion.
 
 Each nonblank field is sent to the configured server in full, including quoted material and any text past the scanner's byte budget.
+That includes every instruction file `scan` reads: a private `CLAUDE.local.md` and the files in directories above the project are among them.
+The server is told that such a source is an instruction file from a project directory or one above it.
 The per-sentence questions use the scanner's own sentence splitter, leave out sentences wholly inside code fences or block quotes, and stop at 120 sentences and pairs; the whole-field questions see everything.
 Each request has a 90-second timeout.
 The hook never calls the decider.
