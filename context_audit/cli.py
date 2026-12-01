@@ -172,10 +172,12 @@ def _scan_source(source: Source, root: Path) -> tuple[list[Field], ScanResult | 
     return fields, scan_fields(fields, state_root=root, budget=STATIC_BUDGET)
 
 
-def _second_opinion(cfg: decider.Config, fields: list[Field]) -> str:
+def _second_opinion(cfg: decider.Config, fields: list[Field], kind: str) -> str:
     """The highest verdict over a source's fields. A failed call outranks review and none,
     so a source is never reported clean when part of it went unjudged."""
-    verdicts = {decider.decide(cfg, [f.text], f.surface) for f in fields if f.text.strip()}
+    verdicts = {
+        decider.decide(cfg, [f.text], f.surface, kind=kind) for f in fields if f.text.strip()
+    }
     for v in ("high", "error", "review"):
         if v in verdicts:
             return v
@@ -249,7 +251,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             results_by_source[s.source_id] = result
             found.extend((f, s) for f in result.findings)
             if cfg is not None and opinions is not None:
-                opinions.append((s, _second_opinion(cfg, fields)))
+                opinions.append((s, _second_opinion(cfg, fields, s.kind)))
     events, _ = split_records(state.read_events(root))
     on_record = {e.get("finding_id") for e in events if e.get("event") == "scan"}
     for f, s in found:
