@@ -117,6 +117,7 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
   Instruction files are read from the project and every directory above it: `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md` and `.claude/AGENTS.md`.
   All five are read wherever they exist, though Claude Code reads `AGENTS.md` only from version 2.1.277, and by default only when no `CLAUDE.md` applies.
   In the project itself, every `.md` file under `.claude/rules/` is read too, up to eight directories deep.
+  Each directory listed there counts against the same limit as the files read, so a tree of empty directories ends the inventory with `too-many` like any other.
   No instruction file inside your Claude Code directory (`~/.claude`, or the one `--claude-dir` names) is read; `CLAUDE_CONFIG_DIR` is not consulted.
   See [Instruction files](#instruction-files).
   Plugins are found through Claude Code's `installed_plugins.json`, so a plugin loaded only for one session with `--plugin-dir` is not inventoried.

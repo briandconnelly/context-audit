@@ -189,10 +189,15 @@ class _Walk:
 
     def read(self, root: Path, rel: Path) -> tuple[bytes, str]:
         """Read a file for enumeration; raises _Absent when it does not exist."""
+        self.spend()
+        return _read(root, rel, DEFAULT_MAX_BYTES)
+
+    def spend(self) -> None:
+        """Count one file read, or one directory listed in a recursive walk, against
+        MAX_FILES; raises _Full once it is spent."""
         self.files += 1
         if self.files > MAX_FILES:
             raise _Full
-        return _read(root, rel, DEFAULT_MAX_BYTES)
 
     def file(self, kind: str, name: str, root: Path, rel: Path) -> None:
         try:
@@ -384,6 +389,7 @@ def _links_to_dir(entry: os.DirEntry[str]) -> bool:
 def _rules(walk: _Walk, root: Path, rel: Path, config: Path, depth: int = 0) -> None:
     """Every .md file below root/rel (a project's .claude/rules), as Claude Code finds
     them. A symlinked directory is recorded as skipped, not followed."""
+    walk.spend()  # a tree of nothing but directories must still run out of budget
     for entry in walk.entries(root, rel, "instruction_file"):
         below = rel / entry.name
         if entry.is_dir(follow_symlinks=False):

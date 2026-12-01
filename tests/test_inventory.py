@@ -1273,3 +1273,15 @@ def test_a_project_path_with_dotdot_through_a_symlink_is_resolved(tmp_path, monk
     proj = tmp_path / "work" / "link" / ".." / "repo"
     found = instruction_files(tmp_path, host_roots(tmp_path, host, proj))
     assert found == ["other/repo/AGENTS.md"]
+
+
+def test_a_rules_tree_of_directories_spends_the_shared_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    monkeypatch.setattr(inventory, "MAX_FILES", 40)
+    proj = tmp_path / "proj"
+    for i in range(60):
+        (proj / ".claude" / "rules" / f"d{i:02}").mkdir(parents=True)
+    write(proj / ".claude" / "rules" / "zz" / "late.md", "x\n")
+    sources = enumerate_sources(host_roots(tmp_path, "claude", proj))
+    assert [(s.kind, s.path, s.skipped) for s in sources][-1] == ("plugin_file", None, "too-many")
+    assert not [s for s in sources if s.path and s.path.name == "late.md"]
