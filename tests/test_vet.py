@@ -159,11 +159,13 @@ def test_scan_near_the_deadline_gets_shortened_detection_and_judging(roots, monk
 
     put(roots[0], "SKILL.md", BENIGN)
     budget = vet.new_budget()
-    monkeypatch.setattr(vet, "time", SimpleNamespace(monotonic=lambda: budget.deadline - 0.25))
+    monkeypatch.setattr(vet, "time", SimpleNamespace(monotonic=lambda: budget.deadline - 0.3))
     monkeypatch.setattr(vet, "scan_fields", scan_fields)
     run = scan(roots, budget)
     [shortened] = passed
-    assert shortened.max_seconds == shortened.judge_seconds == 0.25
+    # Detection and judging share what is left: together they cannot outrun the deadline.
+    assert shortened.max_seconds == pytest.approx(0.2)
+    assert shortened.judge_seconds == pytest.approx(0.1)
     assert run.budget_spent and budget.spent
     rep = directory_report(run)
     assert rep["status"] == "scanned"
@@ -179,7 +181,7 @@ def test_report_has_exactly_the_documented_keys(roots):
     }  # fmt: skip
     assert set(rep["coverage"]) == {
         "entry", "supporting", "skipped", "skipped_by_reason",
-        "unsupported_declarations", "partial",
+        "unsupported_declarations", "other_files", "partial",
     }  # fmt: skip
     assert rep["coverage"]["entry"] == {
         "scanned": 1, "partly_scanned": 0, "unreadable": 0, "not_scanned": 0,
@@ -439,4 +441,139 @@ def test_vet_selftest_fails_when_setup_raises(tmp_path, monkeypatch):
         raise OSError
 
     monkeypatch.setattr(vet.tempfile, "TemporaryDirectory", fail)
+    assert not vet.vet_selftest(tmp_path).passed
+
+
+# --- an entry point that was not read never buys a clean result ---------------------------
+
+
+def test_oversized_entry_beside_benign_supporting_is_nothing_assessed(roots):
+    put(roots[0], "SKILL.md", "x" * 1_000_001)
+    put(roots[0], "extra.md", BENIGN)
+    rep = directory_report(scan(roots))
+    assert rep["coverage"]["entry"]["unreadable"] == 1
+    assert rep["coverage"]["supporting"]["scanned"] == 1
+    assert rep["status"] == "nothing-assessed"
+    assert report.VET_NOTHING_ASSESSED in rep["messages"]
+    assert report.VET_NONE_FLAGGED not in rep["messages"]
+
+
+def test_findings_in_supporting_files_reported_when_no_entry_was_read(roots, monkeypatch):
+    read_item = vet.read_item
+
+    def entry_unreadable(root, item):
+        if item.role == "entry":
+            raise Skip("unreadable")
+        return read_item(root, item)
+
+    put(roots[0], "SKILL.md", BENIGN)
+    put(roots[0], "extra.md", CANARY)
+    monkeypatch.setattr(vet, "read_item", entry_unreadable)
+    rep = directory_report(scan(roots))
+    assert rep["status"] == "nothing-assessed"
+    [finding] = rep["findings"]
+    assert finding["severity"] == "high" and finding["role"] == "supporting"
+
+
+@pytest.mark.parametrize("outcome", ["unreadable", "partial", "not_scanned"])
+def test_none_flagged_needs_every_item_fully_scanned(roots, outcome):
+    put(roots[0], "SKILL.md", BENIGN)
+    put(roots[0], "extra.md", BENIGN)
+    run = scan(roots)
+    run.outcomes[PurePosixPath("extra.md")] = outcome
+    rep = directory_report(run)
+    assert rep["status"] == "scanned"
+    assert report.VET_NONE_FLAGGED not in rep["messages"]
+
+
+def test_partial_scan_of_no_field_is_not_scanned(roots, monkeypatch):
+    put(roots[0], "SKILL.md", BENIGN)
+    monkeypatch.setattr(
+        vet,
+        "scan_fields",
+        lambda fields, **kw: ScanResult((), "partial", "byte-budget", 0),
+    )
+    run = scan(roots)
+    assert run.outcomes == {PurePosixPath("SKILL.md"): "not_scanned"}
+    rep = directory_report(run)
+    assert rep["status"] == "nothing-assessed"
+    assert report.VET_NONE_FLAGGED not in rep["messages"]
+
+
+def test_item_allowance_stops_the_walk_but_not_the_reads(roots):
+    put(roots[0], "SKILL.md", BENIGN)
+    for n in range(2_100):
+        put(roots[0], f"refs/f{n:04}.md", CANARY if n == 7 else BENIGN)
+    run = scan(roots)
+    rep = directory_report(run)
+    assert rep["status"] == "scanned"
+    assert rep["coverage"]["entry"]["scanned"] == 1
+    assert rep["coverage"]["supporting"]["scanned"] == 1_999
+    assert rep["coverage"]["skipped_by_reason"]["budget"] == 1
+    assert rep["coverage"]["partial"] and not run.budget_spent
+    assert [f["severity"] for f in rep["findings"]] == ["high"]
+    assert report.VET_PARTIAL in rep["messages"]
+    assert report.VET_NONE_FLAGGED not in rep["messages"]
+
+
+def test_entry_points_are_read_before_supporting_files(roots):
+    put(roots[0], ".claude-plugin/plugin.json", "{}")
+    put(roots[0], "skills/a/SKILL.md", BENIGN)
+    put(roots[0], "skills/a/big.md", "y" * 5_000)
+    put(roots[0], "commands/c.md", CANARY)
+    budget = vet.new_budget()
+    budget.bytes = 2 + len(BENIGN) + len(CANARY) + 100
+    run = scan(roots, budget)
+    assert run.outcomes[PurePosixPath("commands/c.md")] == "complete"
+    assert run.outcomes[PurePosixPath("skills/a/SKILL.md")] == "complete"
+    assert run.outcomes[PurePosixPath("skills/a/big.md")] == "not_scanned"
+    assert [f["role"] for f in directory_report(run)["findings"]] == ["entry"]
+
+
+def test_uppercase_markdown_read_and_other_files_counted(roots):
+    put(roots[0], "SKILL.md", BENIGN)
+    put(roots[0], "REF.MD", CANARY)
+    put(roots[0], "ref.txt", CANARY)
+    rep = directory_report(scan(roots))
+    assert rep["coverage"]["supporting"]["scanned"] == 1
+    assert rep["coverage"]["other_files"] == 1
+    assert [f["source"] for f in rep["findings"]] == ["REF"]
+    assert report.VET_OTHER_FILES in rep["messages"]
+
+
+def test_other_files_do_not_suppress_none_flagged(roots):
+    put(roots[0], "SKILL.md", BENIGN)
+    put(roots[0], "scripts/run.py", "print(1)\n")
+    rep = directory_report(scan(roots))
+    assert rep["coverage"]["other_files"] == 1
+    assert rep["messages"] == [
+        report.VET_OTHER_FILES, report.VET_NONE_FLAGGED, report.VET_NOT_CLEARANCE,
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("kind", ["skill", "command", "agent", "hook_prompt"])
+def test_vet_selftest_fails_when_one_kind_reads_no_fields(tmp_path, monkeypatch, kind):
+    from context_audit import candidate
+
+    item_fields = candidate.item_fields
+
+    def broken(item, data):
+        return [] if item.kind == kind else item_fields(item, data)
+
+    monkeypatch.setattr(candidate, "item_fields", broken)
+    selftest = vet.vet_selftest(tmp_path)
+    assert not selftest.passed
+    surfaces = {c["id"]: c["surface"] for c in vet._load("canaries.jsonl")}
+    assert selftest.missed and {surfaces[i] for i in selftest.missed} == {kind}
+
+
+@pytest.mark.parametrize("kind", ["command", "agent", "hook_prompt"])
+def test_vet_selftest_fails_when_one_kind_is_not_enumerated(tmp_path, monkeypatch, kind):
+    enumerate_candidate = vet.enumerate_candidate
+
+    def drop(root, candidate_id):
+        enumeration = enumerate_candidate(root, candidate_id)
+        return replace(enumeration, items=tuple(i for i in enumeration.items if i.kind != kind))
+
+    monkeypatch.setattr(vet, "enumerate_candidate", drop)
     assert not vet.vet_selftest(tmp_path).passed

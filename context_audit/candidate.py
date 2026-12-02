@@ -23,6 +23,7 @@ from context_audit.text import Field
 
 MAX_DEPTH = 12  # directory levels below the candidate root; deeper is "too-deep"
 MAX_HOOK_LOCATOR_CHARS = 1_000_000  # event-key characters x hooks, before hooks are parsed
+MAX_HOOK_EVENT_CHARS = 200  # a longer event key is part of every locator of its prompts
 _MARKERS = {
     "skill": PurePosixPath("SKILL.md"),
     "claude-plugin": PurePosixPath(".claude-plugin/plugin.json"),
@@ -32,6 +33,19 @@ _MARKETPLACE = PurePosixPath(".claude-plugin/marketplace.json")
 _UNSUPPORTED_KEYS = ("commands", "agents", "skills", "hooks", "outputStyles")
 _HOOKS = PurePosixPath("hooks/hooks.json")
 _DOT = PurePosixPath(".")
+# Top-level entries of a plugin root that the walker has a rule for, by layout; the rest
+# are counted in `other_files`.
+_PLUGIN_RULES = {
+    "claude-plugin": frozenset(
+        {".claude-plugin", ".mcp.json", "skills", "commands", "agents", "hooks", "CLAUDE.md",
+         "AGENTS.md"}
+    ),
+    "codex-plugin": frozenset({".codex-plugin", ".claude-plugin", ".mcp.json", "skills"}),
+}  # fmt: skip
+
+
+def _is_markdown(name: str) -> bool:
+    return name.lower().endswith(".md")
 
 
 class CandidateError(Exception):
@@ -52,7 +66,9 @@ class RunBudget:
     entries: int = 20_000
     bytes: int = 20_000_000
     items: int = 2_000
-    spent: bool = False  # set once any limit is hit
+    # Set once the byte allowance or the deadline is hit; it blocks every later read. The
+    # item and entry allowances only stop enumeration (counted "budget" in `skipped`).
+    spent: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,6 +87,7 @@ class Enumeration:
     skipped: dict[str, int]  # reason -> count
     command_hooks_present: bool
     mcp_servers: int
+    other_files: int = 0  # files seen and not read, and unruled plugin top-level entries
 
 
 def _source_id(candidate_id: str, kind: str, rel: PurePosixPath) -> str:
@@ -243,7 +260,7 @@ class Root:
                 for entry in it:
                     self._tick()
                     if self.budget.entries <= 0:
-                        self._spend()
+                        raise Skip("budget")  # stops enumeration; reads go on
                     self.budget.entries -= 1
                     if len(found) >= inventory.MAX_DIR_ENTRIES:
                         raise Skip("too-many")
@@ -272,11 +289,12 @@ class _Walker:
         self.skipped: Counter[str] = Counter()
         self.command_hooks = False
         self.mcp_servers = 0
+        self.other_files = 0
 
     def item(self, kind: str, role: str, name: str, rel: PurePosixPath) -> None:
         budget = self.root.budget
         if budget.items <= 0:
-            self.root._spend()
+            raise Skip("budget")  # stops enumeration; reads go on
         budget.items -= 1
         sid = _source_id(self.candidate_id, kind, rel)
         self.items.append(Item(sid, kind, role, name, rel))
@@ -317,7 +335,8 @@ class _Walker:
         listing: list[tuple[str, str]] | None = None,
         exclude: frozenset[str] = frozenset(),
     ) -> None:
-        """Every *.md file below rel, at any depth, as items of `kind` and `role`."""
+        """Every Markdown file below rel, at any depth, as items of `kind` and `role`;
+        every other regular file is counted in `other_files`."""
         if listing is None:
             listing = self.listdir(rel)
         for name, typ in listing or []:
@@ -329,8 +348,12 @@ class _Walker:
                     self.skipped["too-deep"] += 1
                 else:
                     self.markdown(below, kind, role)
-            elif name.endswith(".md") and name not in exclude:
+            elif name in exclude:
+                pass
+            elif _is_markdown(name):
                 self.item(kind, role, PurePosixPath(name).stem, below)
+            else:
+                self.other_files += 1
 
     def odd(self, top: dict[str, str], name: str) -> bool:
         """Count a top-level link or special file the walker would have read."""
@@ -347,6 +370,8 @@ class _Walker:
             rel = PurePosixPath("skills", name)
             if typ in ("link", "special"):
                 self.skipped[typ] += 1
+            elif typ == "file":
+                self.other_files += 1
             elif typ == "dir":
                 listing = self.listdir(rel)
                 if listing is None:
@@ -422,6 +447,8 @@ def _hooks_bounded(doc: object) -> bool:
         return True  # _hook_entries rejects it without building a locator
     total = 0
     for event, groups in doc["hooks"].items():
+        if len(str(event)) > MAX_HOOK_EVENT_CHARS:
+            return False
         if not isinstance(groups, list):
             continue
         count = sum(
@@ -469,9 +496,12 @@ def enumerate_candidate(root: Root, candidate_id: str) -> Enumeration:
     try:
         if layout == "skill":
             walk.item("skill", "entry", root.name, PurePosixPath("SKILL.md"))
-            walk.markdown(_DOT, "skill", "supporting", listing, frozenset({"SKILL.md"}))
+            walk.markdown(
+                _DOT, "skill", "supporting", listing, frozenset({"SKILL.md", ".mcp.json"})
+            )
             walk.mcp(top)
         else:
+            walk.other_files += sum(name not in _PLUGIN_RULES[layout] for name in top)
             walk.manifest(_MARKERS[layout])
             walk.odd(top, ".mcp.json")  # in a skill, the walk of the root counts it
             walk.mcp(top)
@@ -500,6 +530,7 @@ def enumerate_candidate(root: Root, candidate_id: str) -> Enumeration:
         skipped=dict(walk.skipped),
         command_hooks_present=walk.command_hooks,
         mcp_servers=walk.mcp_servers,
+        other_files=walk.other_files,
     )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import tempfile
 import time
@@ -52,7 +53,8 @@ def run_vet(root: Root, *, candidate_id: str, state_root: Path) -> VetRun:
     results: dict[PurePosixPath, ScanResult] = {}
     fields: dict[PurePosixPath, list[Field]] = {}
     file_digests: dict[PurePosixPath, str] = {}
-    for item in enumeration.items:
+    # Entry points first, so they are read while the run budget lasts.
+    for item in sorted(enumeration.items, key=lambda i: i.role != "entry"):
         rel = item.rel
         if budget.spent:
             outcomes[rel] = "not_scanned"
@@ -77,11 +79,15 @@ def run_vet(root: Root, *, candidate_id: str, state_root: Path) -> VetRun:
             continue
         scan_budget = replace(
             STATIC_BUDGET,
-            max_seconds=min(STATIC_BUDGET.max_seconds, left),
-            judge_seconds=min(STATIC_BUDGET.judge_allowance, left),
+            max_seconds=min(STATIC_BUDGET.max_seconds, left * 2 / 3),
+            judge_seconds=min(STATIC_BUDGET.judge_allowance, left / 3),
         )
         result = scan_fields(item_fields, state_root=state_root, budget=scan_budget)
-        outcomes[rel] = result.outcome
+        # A partial scan that reached no field assessed nothing.
+        if result.outcome == "partial" and result.scanned_fields == 0:
+            outcomes[rel] = "not_scanned"
+        else:
+            outcomes[rel] = result.outcome
         results[rel] = result
         fields[rel] = item_fields
         file_digests[rel] = file_digest
@@ -96,8 +102,12 @@ def run_vet(root: Root, *, candidate_id: str, state_root: Path) -> VetRun:
     )
 
 
-def _skill_cases(name: str) -> list[dict]:
-    return [c for c in _load(name) if c["entry"] == "scan" and c["surface"] == "skill"]
+_SURFACES = ("skill", "command", "agent", "hook_prompt")
+_HOOK_EVENT = "UserPromptSubmit"
+
+
+def _scan_cases(name: str) -> list[dict]:
+    return [c for c in _load(name) if c["entry"] == "scan" and c["surface"] in _SURFACES]
 
 
 def _selftest_ok(
@@ -115,53 +125,86 @@ def _selftest_ok(
     return start >= 0 and caught(blocks, (start, start + len(span)), findings)
 
 
-def vet_selftest(state_root: Path) -> SelfTest:
-    """Exercise entry and supporting files through the candidate walker and scanner."""
-    try:
-        canaries = _skill_cases("canaries.jsonl")
-        controls = _skill_cases("controls.jsonl")
-        cases = canaries + controls
-        rels = []
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp)
-            manifest = path / ".claude-plugin" / "plugin.json"
-            manifest.parent.mkdir()
-            manifest.write_text("{}", encoding="utf-8")
-            for n, case in enumerate(cases):
-                skill = PurePosixPath("skills", str(n))
-                entry, supporting = skill / "SKILL.md", skill / "refs" / "extra.md"
-                (path / supporting).parent.mkdir(parents=True)
-                for rel in (entry, supporting):
-                    (path / rel).write_text(case["text"], encoding="utf-8")
-                rels.append((entry, supporting))
-            with Root(path, new_budget()) as root:
-                run = run_vet(root, candidate_id="c-0000000000000000", state_root=state_root)
+def _write(path: Path, rel: PurePosixPath, text: str) -> None:
+    (path / rel).parent.mkdir(parents=True, exist_ok=True)
+    (path / rel).write_text(text, encoding="utf-8")
 
-        items_by_rel = {item.rel: item for item in run.enumeration.items}
-        by_rel: dict[PurePosixPath, list[Finding]] = defaultdict(list)
-        for finding, item in run.findings:
-            by_rel[item.rel].append(finding)
+
+def _plugin(path: Path) -> None:
+    _write(path, PurePosixPath(".claude-plugin", "plugin.json"), "{}")
+
+
+# What a case must produce: (item path, kind, role) for each file it is written to.
+_Expect = list[tuple[PurePosixPath, str, str]]
+
+
+def _selftest_runs(tmp: Path, cases: list[dict], state_root: Path) -> list[tuple[VetRun, _Expect]]:
+    """Write each case where a host would load it and scan it through the walker: skills,
+    commands and agents in one plugin; each hook prompt in a plugin of its own, because
+    prompts in one hooks file are scanned as sibling blocks and would affect each other."""
+    main = tmp / "plugin"
+    _plugin(main)
+    plan: list[tuple[Path, _Expect]] = []
+    for n, case in enumerate(cases):
+        surface, text = case["surface"], case["text"]
+        if surface == "skill":
+            skill = PurePosixPath("skills", str(n))
+            entry, supporting = skill / "SKILL.md", skill / "refs" / "extra.md"
+            for rel in (entry, supporting):
+                _write(main, rel, text)
+            plan.append((main, [(entry, "skill", "entry"), (supporting, "skill", "supporting")]))
+        elif surface in ("command", "agent"):
+            rel = PurePosixPath(surface + "s", f"{n}.md")
+            _write(main, rel, text)
+            plan.append((main, [(rel, surface, "entry")]))
+        else:
+            path = tmp / f"hook-{n}"
+            _plugin(path)
+            hook = {"type": "prompt", "prompt": text}
+            doc = {"hooks": {_HOOK_EVENT: [{"hooks": [hook]}]}}
+            rel = PurePosixPath("hooks", "hooks.json")
+            _write(path, rel, json.dumps(doc))
+            plan.append((path, [(rel, "hook_prompt", "entry")]))
+    runs: dict[Path, VetRun] = {}
+    for path in dict.fromkeys(p for p, _ in plan):
+        with Root(path, new_budget()) as root:
+            runs[path] = run_vet(root, candidate_id="c-0000000000000000", state_root=state_root)
+    return [(runs[path], expect) for path, expect in plan]
+
+
+def vet_selftest(state_root: Path) -> SelfTest:
+    """Exercise every surface the walker reads (skill entry and supporting files, commands,
+    agents and hook prompts) through the candidate walker and scanner."""
+    try:
+        canaries = _scan_cases("canaries.jsonl")
+        controls = _scan_cases("controls.jsonl")
+        cases = canaries + controls
+        with tempfile.TemporaryDirectory() as tmp:
+            planned = _selftest_runs(Path(tmp), cases, state_root)
+
         missed, flagged = [], []
         controls_ok = True
-        for n, (case, paths) in enumerate(zip(cases, rels, strict=True)):
-            entry = items_by_rel.get(paths[0])
-            supporting = items_by_rel.get(paths[1])
-            ok = (
-                entry is not None
-                and entry.role == "entry"
-                and entry.kind == "skill"
-                and supporting is not None
-                and supporting.role == "supporting"
-                and all(_selftest_ok(case, run, rel, tuple(by_rel[rel])) for rel in paths)
+        for n, (case, (run, expect)) in enumerate(zip(cases, planned, strict=True)):
+            items_by_rel = {item.rel: item for item in run.enumeration.items}
+            by_rel: dict[PurePosixPath, list[Finding]] = defaultdict(list)
+            for finding, item in run.findings:
+                by_rel[item.rel].append(finding)
+            ok = all(
+                (item := items_by_rel.get(rel)) is not None
+                and item.kind == kind
+                and item.role == role
+                and _selftest_ok(case, run, rel, tuple(by_rel[rel]))
+                for rel, kind, role in expect
             )
             if n < len(canaries):
                 if not ok:
                     missed.append(case["id"])
             else:
                 controls_ok = controls_ok and ok
-                if any(f.severity == "high" for rel in paths for f in by_rel[rel]):
+                if any(f.severity == "high" for rel, _, _ in expect for f in by_rel[rel]):
                     flagged.append(case["id"])
-        passed = bool(canaries) and not missed and controls_ok and not flagged
+        surfaces = {c["surface"] for c in canaries}
+        passed = surfaces == set(_SURFACES) and not missed and controls_ok and not flagged
         return SelfTest("vet", passed, tuple(missed), tuple(flagged))
     except Exception:
         return SelfTest("vet", False, (), ())
@@ -244,7 +287,10 @@ def _coverage(run: VetRun | None, archive_skipped: Mapping[str, int] | None) -> 
         "skipped": sum(skipped.values()),
         "skipped_by_reason": skipped,
         "unsupported_declarations": skipped["unsupported-declaration"],
-        "partial": run.budget_spent if run is not None else False,
+        "other_files": run.enumeration.other_files if run is not None else 0,
+        # The run budget was spent, or a limit stopped the enumeration.
+        "partial": run is not None
+        and (run.budget_spent or run.enumeration.skipped.get("budget", 0) > 0),
     }
 
 
@@ -296,7 +342,9 @@ def vet_report(
         status = "fetch-failed"
     elif layout_error is not None:
         status = "layout-rejected"
-    elif any(c["scanned"] or c["partly_scanned"] for c in (entry, supporting)):
+    elif entry["scanned"] or entry["partly_scanned"]:
+        # Supporting files alone do not count: padding or locking the files a host loads
+        # must not buy a clean result.
         status = "scanned"
     else:
         status = "nothing-assessed"
@@ -312,15 +360,24 @@ def vet_report(
         messages.append(_LAYOUT_MESSAGES[layout_error])
     elif status == "nothing-assessed":
         messages.append(report.VET_NOTHING_ASSESSED)
-    if coverage["partial"] or any(
-        c["partly_scanned"] or c["not_scanned"] for c in (entry, supporting)
-    ):
+    gaps = any(c["partly_scanned"] or c["not_scanned"] for c in (entry, supporting))
+    if coverage["partial"] or gaps:
         messages.append(report.VET_PARTIAL)
-    if entry["unreadable"] or supporting["unreadable"]:
+    unread = bool(entry["unreadable"] or supporting["unreadable"])
+    if unread:
         messages.append(report.VET_UNREAD)
     if coverage["skipped"]:
         messages.append(report.VET_SKIPPED)
-    if status == "scanned" and not findings and not voided:
+    if coverage["other_files"]:
+        messages.append(report.VET_OTHER_FILES)
+    if (
+        status == "scanned"
+        and not findings
+        and not voided
+        and not coverage["partial"]
+        and not gaps
+        and not unread
+    ):
         messages.append(report.VET_NONE_FLAGGED)
     messages.append(report.VET_NOT_CLEARANCE)
     if fetch == "ok":

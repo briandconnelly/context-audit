@@ -834,9 +834,11 @@ def _vet_args(args: argparse.Namespace) -> tuple[str | None, Target | None]:
 def _vet_exit(rep: dict) -> int:
     if rep["voided"]:
         return EXIT_SELFTEST
+    if any(f["severity"] == "high" for f in rep["findings"]):
+        return EXIT_HIGH  # findings from files that were scanned are never masked by 6
     if rep["status"] != "scanned":
         return EXIT_NOT_SCANNED
-    return EXIT_HIGH if any(f["severity"] == "high" for f in rep["findings"]) else EXIT_OK
+    return EXIT_OK
 
 
 def _vet_directory(state_root: Path, abspath: str) -> dict:
@@ -972,6 +974,7 @@ def _print_vet(rep: dict) -> None:
         print(f"  {role}: " + ", ".join(f"{k} {v}" for k, v in cov[role].items()))
     reasons = ", ".join(f"{k} {v}" for k, v in cov["skipped_by_reason"].items() if v)
     print(f"  skipped: {cov['skipped']}" + (f" ({reasons})" if reasons else ""))
+    print(f"  other files not read: {cov['other_files']}")
     print(f"  partial: {'yes' if cov['partial'] else 'no'}")
     decl = rep["declarations"]
     hooks = "yes" if decl["command_hooks_present"] else "no"

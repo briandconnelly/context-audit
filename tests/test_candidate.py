@@ -366,7 +366,7 @@ def test_listing_stops_at_a_small_entry_allowance_without_reading_the_rest(tmp_p
     with Root(tmp_path, b) as r, pytest.raises(Skip) as s:
         r.listdir(PurePosixPath("big"))
     assert s.value.reason == "budget"
-    assert b.spent and b.entries == 0
+    assert not b.spent and b.entries == 0  # stops the listing, does not block reads
     assert len(pulled) <= 6
 
 
@@ -390,7 +390,7 @@ def test_entry_budget_stops_walk_and_keeps_items(tmp_path):
         put(tmp_path, f"zz/f{n:02}.md")
     b = budget(entries=8)
     e = enum(tmp_path, b=b)
-    assert b.spent
+    assert not b.spent  # the listing allowance stops enumeration, not reads
     assert e.skipped.get("budget") == 1
     assert "SKILL.md" in rels(e)
     assert len(e.items) < 21
@@ -402,7 +402,7 @@ def test_item_budget_stops_walk(tmp_path):
         put(tmp_path, f"r/f{n}.md")
     b = budget(items=3)
     e = enum(tmp_path, b=b)
-    assert len(e.items) == 3 and e.skipped == {"budget": 1} and b.spent
+    assert len(e.items) == 3 and e.skipped == {"budget": 1} and not b.spent
 
 
 def test_byte_budget_counts_manifests_and_item_bodies(tmp_path):
@@ -687,3 +687,63 @@ def test_depth_boundary(tmp_path):
     e = enum(tmp_path)
     assert set(rels(e)) == {"SKILL.md", f"{twelve}/ok.md"}
     assert e.skipped == {"too-deep": 1}
+
+
+def test_markdown_suffix_matched_in_any_case_markers_exact(tmp_path):
+    plugin(tmp_path)
+    put(tmp_path, "skills/a/SKILL.md", SKILL)
+    put(tmp_path, "skills/a/Notes.Md")
+    put(tmp_path, "skills/b/skill.md")
+    put(tmp_path, "commands/GO.MD")
+    put(tmp_path, "claude.md")
+    e = enum(tmp_path)
+    assert rels(e) == {
+        "skills/a/SKILL.md": ("skill", "entry"),
+        "skills/a/Notes.Md": ("skill", "supporting"),
+        "skills/b/skill.md": ("skill", "supporting"),
+        "commands/GO.MD": ("command", "entry"),
+    }
+    assert e.other_files == 1  # claude.md: no rule for it at the plugin root
+
+
+def test_other_files_counted_in_walked_dirs_and_unruled_plugin_entries(tmp_path):
+    plugin(tmp_path)
+    put(tmp_path, "skills/a/SKILL.md", SKILL)
+    put(tmp_path, "skills/a/run.py")
+    put(tmp_path, "skills/loose.txt")
+    put(tmp_path, "commands/c.md")
+    put(tmp_path, "commands/c.sh")
+    put(tmp_path, "output-styles/s.md")
+    put(tmp_path, "output-styles/t.md")
+    put(tmp_path, "README.md")
+    put(tmp_path, "hooks/hooks.json", "{}")
+    put(tmp_path, ".mcp.json", "{}")
+    e = enum(tmp_path)
+    # run.py, loose.txt, c.sh, and the top-level output-styles (once) and README.md
+    assert e.other_files == 5
+
+
+def test_codex_plugin_counts_claude_only_folders_as_other(tmp_path):
+    plugin(tmp_path, kind=".codex-plugin")
+    put(tmp_path, "commands/c.md")
+    put(tmp_path, "CLAUDE.md")
+    e = enum(tmp_path)
+    assert e.items == () and e.other_files == 2
+
+
+def test_skill_layout_does_not_count_its_manifests(tmp_path):
+    put(tmp_path, "SKILL.md", SKILL)
+    put(tmp_path, ".mcp.json", "{}")
+    put(tmp_path, "data.json", "{}")
+    assert enum(tmp_path).other_files == 1
+
+
+def test_long_hook_event_key_is_malformed(tmp_path):
+    plugin(tmp_path)
+    doc = {"hooks": {"E" * 201: [{"hooks": [{"type": "prompt", "prompt": "Hi."}]}]}}
+    put(tmp_path, "hooks/hooks.json", json.dumps(doc))
+    e = enum(tmp_path)
+    assert e.items == () and e.skipped == {"malformed": 1}
+    doc = {"hooks": {"E" * 200: [{"hooks": [{"type": "prompt", "prompt": "Hi."}]}]}}
+    put(tmp_path, "hooks/hooks.json", json.dumps(doc))
+    assert len(enum(tmp_path).items) == 1

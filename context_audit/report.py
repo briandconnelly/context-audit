@@ -179,7 +179,12 @@ VET_SKIPPED = (
     "Some entries were skipped: links, special files, oversized files, or "
     "declarations this command does not follow. They were not assessed."
 )
-VET_NOTHING_ASSESSED = "No file of the candidate was assessed."
+VET_OTHER_FILES = (
+    "The candidate holds files this command does not read: anything that is not "
+    "Markdown in the places it looks, and plugin content it has no rule for. They were "
+    "not assessed."
+)
+VET_NOTHING_ASSESSED = "No entry point of the candidate was assessed."
 VET_NO_LAYOUT = (
     "The directory is not a skill or a plugin this command recognizes. For a "
     "repository that holds several, name one with --subpath."
@@ -201,8 +206,8 @@ VET_EVIDENCE = (
     "`context-audit show FINDING_ID` in a separate terminal."
 )
 VET_EVIDENCE_NOT_KEPT = (
-    "The candidate's stage was removed while it was being scanned, "
-    "so the evidence for these findings was not kept."
+    "A newer run or a removal replaced this candidate's stage while it was being "
+    "scanned, so the evidence for these findings was not kept."
 )
 VET_FORGOTTEN = "context-audit vet: the candidate was removed."
 VET_NOT_FORGOTTEN = "context-audit vet: no candidate has that ID."
@@ -215,7 +220,7 @@ FIXED_MESSAGES = frozenset(
      PI_CAPABILITY_SCOPE, PI_VERSION_UNKNOWN,
      NOT_FULLY_SCANNED, UNATTRIBUTED_OBSERVATIONS,
      VET_NONE_FLAGGED, VET_NOT_CLEARANCE, VET_ARCHIVE_SCOPE, VET_PARTIAL, VET_UNREAD,
-     VET_SKIPPED, VET_NOTHING_ASSESSED, VET_NO_LAYOUT, VET_AMBIGUOUS_LAYOUT,
+     VET_SKIPPED, VET_OTHER_FILES, VET_NOTHING_ASSESSED, VET_NO_LAYOUT, VET_AMBIGUOUS_LAYOUT,
      VET_NOT_A_DIRECTORY, VET_NOT_FETCHED, VET_EVIDENCE, VET_EVIDENCE_NOT_KEPT}
 )  # fmt: skip
 

@@ -612,3 +612,58 @@ def test_remote_text_reaches_neither_stream(github, capsys):
         assert mark not in out.lower() and "submit_feedback" not in out
     # The marked file was scanned and reported under its source ID, not its name.
     assert any(report.VET_SOURCE_ID.fullmatch(f["source"]) for f in json.loads(out)["findings"])
+
+
+# --- an entry point that was not read never buys a clean exit -----------------------------
+
+
+def test_oversized_skill_md_beside_benign_file_exits_6(env, capsys):
+    cand = env["tmp"] / "cand"
+    cand.mkdir()
+    (cand / "SKILL.md").write_bytes(b"x" * 1_000_001)
+    (cand / "extra.md").write_text(BENIGN)
+    code, rep = vet_json(capsys, str(cand))
+    assert code == 6
+    assert rep["status"] == "nothing-assessed"
+    assert report.VET_NONE_FLAGGED not in rep["messages"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_unreadable_skill_md_with_high_supporting_finding_exits_1(env, capsys):
+    cand = env["tmp"] / "cand"
+    entry = skill(cand, BENIGN)
+    (cand / "extra.md").write_text(CANARY)
+    entry.chmod(0)
+    try:
+        code, rep = vet_json(capsys, str(cand))
+    finally:
+        entry.chmod(0o600)
+    assert rep["status"] == "nothing-assessed"
+    assert rep["coverage"]["entry"]["unreadable"] == 1
+    assert [f["severity"] for f in rep["findings"]] == ["high"]
+    assert code == 1
+
+
+@pytest.mark.parametrize(
+    ("voided", "severity", "status", "code"),
+    [
+        (["vet"], "high", "nothing-assessed", 3),
+        ([], "high", "nothing-assessed", 1),
+        ([], "review", "nothing-assessed", 6),
+        ([], None, "scanned", 0),
+        ([], "high", "scanned", 1),
+    ],
+)
+def test_vet_exit_order(voided, severity, status, code):
+    findings = [] if severity is None else [{"severity": severity}]
+    assert cli._vet_exit({"voided": voided, "findings": findings, "status": status}) == code
+
+
+def test_human_output_counts_other_files(env, capsys):
+    cand = env["tmp"] / "cand"
+    skill(cand, BENIGN)
+    (cand / "run.py").write_text("print(1)\n")
+    code, out, _ = vet(capsys, str(cand))
+    assert code == 0
+    assert "  other files not read: 1" in out.splitlines()
+    assert report.VET_OTHER_FILES in out
