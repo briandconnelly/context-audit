@@ -24,6 +24,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 MARKER = ".context-audit-release"
 FILES = [
+    "CHANGELOG.md",
     "LICENSE",
     "README.md",
     "docs/reference.md",
