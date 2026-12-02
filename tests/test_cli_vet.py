@@ -683,3 +683,43 @@ def test_newer_run_during_scan_keeps_its_evidence_not_this_one(env, capsys, monk
     code, rep = vet_json(capsys, str(cand))
     assert code == 1
     assert report.VET_EVIDENCE_NOT_KEPT in rep["messages"]
+
+
+def test_vet_url_stage_replaced_before_locate_is_staging_failed(github, capsys, monkeypatch):
+    wrapped = acquire.acquire
+
+    def overtaken(target, state_root, endpoints=None):
+        got = wrapped(target, state_root, endpoints)
+        assert got.status == "ok" and got.generation is not None
+        later = wrapped(target, state_root, endpoints)  # a concurrent run of the same commit
+        assert later.candidate_id == got.candidate_id and later.generation != got.generation
+        return got
+
+    monkeypatch.setattr(acquire, "acquire", overtaken)
+    code, rep = vet_json(capsys, "--url", URL)
+    assert code == 6
+    assert rep["fetch"] == "staging-failed" and rep["findings"] == []
+
+
+def test_finding_records_keep_the_first_of_each_finding_id(env, capsys):
+    from context_audit import vet as vet_module
+    from context_audit.candidate import Root
+
+    cand = env["tmp"] / "cand"
+    skill(cand, CANARY)
+    home = env["tmp"] / "s"
+    home.mkdir()
+    with Root(cand, vet_module.new_budget()) as root:
+        run = vet_module.run_vet(root, candidate_id="c-0123456789abcdef", state_root=home)
+    assert run.findings
+    doubled = vet_module.replace(run, findings=run.findings + run.findings)
+    records = cli._finding_records(doubled, "c-0123456789abcdef")
+    assert len(records) == len(run.findings)
+
+
+def test_evidence_too_large_reports_not_kept(env, capsys, monkeypatch):
+    skill(env["tmp"] / "cand", CANARY)
+    monkeypatch.setattr(stages, "_FINDINGS_MAX_BYTES", 10)
+    code, rep = vet_json(capsys, str(env["tmp"] / "cand"))
+    assert code == 1
+    assert report.VET_EVIDENCE_NOT_KEPT in rep["messages"]

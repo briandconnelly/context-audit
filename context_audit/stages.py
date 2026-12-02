@@ -440,6 +440,11 @@ def write_findings(
                 meta = _meta(stage)
                 if meta is None or meta["generation"] != generation:
                     return False
+                # The reader's limit, so what is written can be read back.
+                size = len(json.dumps(records, ensure_ascii=True, separators=(",", ":")))
+                if size > _FINDINGS_MAX_BYTES:
+                    _write_json(stage, "findings.json", [])
+                    return False
                 _write_json(stage, "findings.json", records)
                 return True
 

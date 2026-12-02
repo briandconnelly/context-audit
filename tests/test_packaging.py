@@ -422,8 +422,14 @@ def test_vet_skill_follows_the_entry_point_status_rule():
     assert "say that no entry point of the candidate was assessed" in text
     assert "If the report lists any findings, still present them" in text
     assert "at least one finding is `high`, even when `status` is not `scanned`" in text
-    assert "no entry point of the candidate was assessed and nothing `high` was found" in text
-    assert "an expected outcome: nothing was assessed" in text
+    assert "no entry point of the candidate was assessed and no `high` finding was made" in text
+    assert "nothing was assessed" not in text
+    assert "no `high` finding was made, which is an expected outcome" in text
+    assert "supporting files may still have been scanned and may carry `review` findings" in text
+    assert (
+        "`coverage.supporting`, `coverage.skipped_by_reason` and `coverage.other_files`, "
+        "even when `findings` is empty" in text
+    )
 
 
 def test_vet_skill_says_what_a_finding_holds_and_never_holds():
@@ -437,7 +443,11 @@ def test_vet_skill_says_what_a_finding_holds_and_never_holds():
 def test_vet_skill_review_wording():
     text = vet_prose()
     assert "one new run" in text and "Run exactly one command" not in text
-    assert "any command you are about to run or hand over still contains `${`" in text
+    assert "program path of a command you are about to run or hand over" in text
+    assert (
+        "still contains the literal `${CLAUDE_PLUGIN_ROOT}` after the host's substitution" in text
+    )
+    assert "`./notes${draft}`, is part of that value and does not count" in text
     assert "neither run nor give that command" in text
     assert "the owner gave a directory, say that it is not a skill or plugin directory" in text
     assert "whose contents may be relayed" in text and "safe to relay" not in text
@@ -476,3 +486,17 @@ def test_readme_does_not_say_code_is_counted():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "counted but never judged" not in readme
     assert "only command-hook presence and the number of MCP server declarations" in readme
+
+
+def test_vet_reference_states_the_second_review_rulings():
+    ref = " ".join(_vet_reference().split())
+    for phrase in (
+        "`coverage.skipped` is 0",
+        "only the files directly in the folder whose names end in exactly lowercase `.md`",
+        "each event whose name is longer than 200 characters is dropped",
+        "`findings.json` is limited to 32 MiB",
+        "a regular file named `skills` or `commands`",
+        "the fetch is reported as `staging-failed`",
+    ):
+        assert phrase in ref, phrase
+    assert "at any depth, is more than a host is known to load" not in ref

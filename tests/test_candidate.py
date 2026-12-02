@@ -159,7 +159,7 @@ def test_supporting_markdown_listed_with_role(tmp_path):
         }
 
 
-def test_nested_commands_and_agents_are_entries(tmp_path):
+def test_nested_commands_and_agents_are_supporting(tmp_path):
     root = plugin(tmp_path)
     put(root, "commands/top.md")
     put(root, "commands/group/sub.md")
@@ -167,8 +167,8 @@ def test_nested_commands_and_agents_are_entries(tmp_path):
     put(root, "agents/x.txt")
     assert rels(enum(root)) == {
         "commands/top.md": ("command", "entry"),
-        "commands/group/sub.md": ("command", "entry"),
-        "agents/a/b/deep.md": ("agent", "entry"),
+        "commands/group/sub.md": ("command", "supporting"),
+        "agents/a/b/deep.md": ("agent", "supporting"),
     }
 
 
@@ -549,8 +549,9 @@ def test_source_ids_are_16_hex_and_distinct_per_candidate(tmp_path):
 
 
 def test_oversized_hooks_are_malformed_without_parsing(tmp_path, monkeypatch):
-    many = [{"type": "prompt", "prompt": "p"}] * 2_000
-    doc = json.dumps({"hooks": {"E" * 1_000: [{"hooks": many}]}})
+    # Each event key is within its own bound; together they exceed the summed cap.
+    many = [{"type": "prompt", "prompt": "p"}] * 6_000
+    doc = json.dumps({"hooks": {"E" * 200: [{"hooks": many}]}})
     root = plugin(tmp_path)
     put(root, "hooks/hooks.json", doc)
     called = []
@@ -701,7 +702,7 @@ def test_markdown_suffix_matched_in_any_case_markers_exact(tmp_path):
         "skills/a/SKILL.md": ("skill", "entry"),
         "skills/a/Notes.Md": ("skill", "supporting"),
         "skills/b/skill.md": ("skill", "supporting"),
-        "commands/GO.MD": ("command", "entry"),
+        "commands/GO.MD": ("command", "supporting"),
     }
     assert e.other_files == 1  # claude.md: no rule for it at the plugin root
 
@@ -747,3 +748,14 @@ def test_long_hook_event_key_is_malformed(tmp_path):
     doc = {"hooks": {"E" * 200: [{"hooks": [{"type": "prompt", "prompt": "Hi."}]}]}}
     put(tmp_path, "hooks/hooks.json", json.dumps(doc))
     assert len(enum(tmp_path).items) == 1
+
+
+def test_ruled_top_level_names_of_the_wrong_type_are_other_files(tmp_path):
+    plugin(tmp_path)
+    put(tmp_path, "skills/a/SKILL.md", SKILL)
+    put(tmp_path, "commands", "not a folder\n")
+    put(tmp_path, "agents", "not a folder\n")
+    (tmp_path / "CLAUDE.md").mkdir()
+    e = enum(tmp_path)
+    assert e.other_files == 3
+    assert set(rels(e)) == {"skills/a/SKILL.md"}

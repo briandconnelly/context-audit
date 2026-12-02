@@ -451,3 +451,17 @@ def test_oversized_findings_read_as_absent(root, tmp_path):
     assert stages.find_record(root, "f") is None
     findings.write_text(json.dumps([record]), encoding="utf-8")
     assert stages.find_record(root, "f") == record
+
+
+def test_findings_round_trip_at_the_limit_and_not_over_it(root, tmp_path, monkeypatch):
+    candidate_id, generation = stages.register_directory(root, str(tmp_path))
+    records = [{"finding_id": "f", "pad": "x" * 40}]
+    size = len(json.dumps(records, separators=(",", ":")))
+    monkeypatch.setattr(stages, "_FINDINGS_MAX_BYTES", size)
+    assert stages.write_findings(root, candidate_id, generation, records)
+    assert stages.find_record(root, "f") == records[0]
+    bigger = [{"finding_id": "f", "pad": "x" * 41}]
+    assert not stages.write_findings(root, candidate_id, generation, bigger)
+    findings = root / "candidates" / candidate_id / "findings.json"
+    assert json.loads(findings.read_bytes()) == []
+    assert stages.find_record(root, "f") is None

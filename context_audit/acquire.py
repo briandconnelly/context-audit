@@ -42,6 +42,7 @@ class Acquired:
     commit: str | None
     candidate_id: str | None
     skipped: dict[str, int]
+    generation: str | None = None  # the generation of the stage this run published
 
 
 def acquire(target: Target, state_root: Path, endpoints: tuple[str, str] | None = None) -> Acquired:
@@ -64,7 +65,7 @@ def acquire(target: Target, state_root: Path, endpoints: tuple[str, str] | None 
             return Acquired(status, commit, None, skipped)
         candidate_id = stages.url_id(target.owner, target.repo, commit, subpath_text(target))
         try:
-            stages.publish(
+            generation = stages.publish(
                 state_root,
                 candidate_id,
                 temp,
@@ -75,7 +76,7 @@ def acquire(target: Target, state_root: Path, endpoints: tuple[str, str] | None 
         except _STAGING_ERRORS:
             return Acquired("staging-failed", commit, None, skipped)
         published = True
-        return Acquired("ok", commit, candidate_id, skipped)
+        return Acquired("ok", commit, candidate_id, skipped, generation)
     finally:
         if not published:
             with suppress(*_STAGING_ERRORS):

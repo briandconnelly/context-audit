@@ -138,8 +138,8 @@ def test_vet_messages_are_fixed():
         "not assessed."
     )
     assert report.VET_EVIDENCE_NOT_KEPT == (
-        "A newer run or a removal replaced this candidate's stage while it was being "
-        "scanned, so the evidence for these findings was not kept."
+        "The evidence for these findings was not kept: the candidate's stage was replaced "
+        "or removed during the scan, or the evidence was too large to store."
     )
     assert "--subpath" in report.VET_NO_LAYOUT
     for cli_message in (

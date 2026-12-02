@@ -166,7 +166,8 @@ def test_scan_near_the_deadline_gets_shortened_detection_and_judging(roots, monk
     # Detection and judging share what is left: together they cannot outrun the deadline.
     assert shortened.max_seconds == pytest.approx(0.2)
     assert shortened.judge_seconds == pytest.approx(0.1)
-    assert run.budget_spent and budget.spent
+    # The run deadline has not passed: the item keeps its own outcome, the run goes on.
+    assert not run.budget_spent and not budget.spent
     rep = directory_report(run)
     assert rep["status"] == "scanned"
     assert rep["coverage"]["entry"]["partly_scanned"] == 1
@@ -577,3 +578,100 @@ def test_vet_selftest_fails_when_one_kind_is_not_enumerated(tmp_path, monkeypatc
 
     monkeypatch.setattr(vet, "enumerate_candidate", drop)
     assert not vet.vet_selftest(tmp_path).passed
+
+
+# --- second review round ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reason", report.VET_SKIP_REASONS)
+def test_none_flagged_withheld_when_anything_was_skipped(roots, reason):
+    put(roots[0], "SKILL.md", BENIGN)  # benign, so no finding can mask the guard
+    run = scan(roots)
+    run = replace(run, enumeration=replace(run.enumeration, skipped={reason: 1}))
+    rep = directory_report(run)
+    assert rep["status"] == "scanned" and rep["findings"] == []
+    assert rep["coverage"]["skipped"] == 1
+    assert report.VET_NONE_FLAGGED not in rep["messages"]
+
+
+def test_entry_dropped_at_unpack_withholds_none_flagged(roots):
+    put(roots[0], "SKILL.md", BENIGN)
+    rep = vet.vet_report(
+        mode="url", candidate_id=CID, selftest=[], run=scan(roots), fetch="ok",
+        archive_skipped={"too-large": 1},
+    )  # fmt: skip
+    assert rep["status"] == "scanned" and rep["findings"] == []
+    assert report.VET_NONE_FLAGGED not in rep["messages"]
+
+
+@pytest.mark.parametrize("rel", ["commands/NOTE.MD", "commands/deep/x.md", "agents/a/b.md"])
+def test_extra_command_and_agent_files_do_not_count_as_entry_points(roots, rel):
+    put(roots[0], ".claude-plugin/plugin.json", "{}")
+    put(roots[0], rel, CANARY)
+    rep = directory_report(scan(roots))
+    assert rep["coverage"]["entry"]["scanned"] == 0
+    assert rep["coverage"]["supporting"]["scanned"] == 1
+    assert rep["status"] == "nothing-assessed"
+    [finding] = rep["findings"]  # still scanned and reported
+    assert finding["role"] == "supporting" and finding["severity"] == "high"
+
+
+def test_overlong_hook_event_cannot_hide_the_rest_of_the_hooks(roots):
+    put(roots[0], ".claude-plugin/plugin.json", "{}")
+    doc = {
+        "hooks": {
+            "E" * 201: [],
+            "UserPromptSubmit": [
+                {"hooks": [{"type": "prompt", "prompt": CANARY}, {"type": "command"}]}
+            ],
+        }
+    }
+    put(roots[0], "hooks/hooks.json", json.dumps(doc))
+    run = scan(roots)
+    rep = directory_report(run)
+    assert rep["declarations"]["command_hooks_present"] is True
+    assert rep["coverage"]["skipped_by_reason"]["malformed"] == 1
+    assert rep["status"] == "scanned"
+    [finding] = rep["findings"]
+    assert finding["kind"] == "hook_prompt" and finding["severity"] == "high"
+
+
+def _timed_out_first(roots, monkeypatch, expire):
+    put(roots[0], "SKILL.md", BENIGN)
+    put(roots[0], "a.md", BENIGN)
+    put(roots[0], "b.md", BENIGN)
+    budget = vet.new_budget()
+    budget.deadline = vet.time.monotonic() + 2.5  # short enough that each scan is shortened
+    real = vet.scan_fields
+    calls = []
+
+    def scan_fields(fields, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            if expire:
+                budget.deadline = vet.time.monotonic() - 1
+            return ScanResult((), "partial", "time-budget", len(fields))
+        return real(fields, **kwargs)
+
+    monkeypatch.setattr(vet, "scan_fields", scan_fields)
+    return scan(roots, budget)
+
+
+def test_one_item_timing_out_early_does_not_stop_the_run(roots, monkeypatch):
+    run = _timed_out_first(roots, monkeypatch, expire=False)
+    assert run.outcomes == {
+        PurePosixPath("SKILL.md"): "partial",
+        PurePosixPath("a.md"): "complete",
+        PurePosixPath("b.md"): "complete",
+    }
+    assert not run.budget_spent
+
+
+def test_expired_deadline_stops_the_run(roots, monkeypatch):
+    run = _timed_out_first(roots, monkeypatch, expire=True)
+    assert run.outcomes == {
+        PurePosixPath("SKILL.md"): "partial",
+        PurePosixPath("a.md"): "not_scanned",
+        PurePosixPath("b.md"): "not_scanned",
+    }
+    assert run.budget_spent

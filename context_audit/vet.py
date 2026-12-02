@@ -92,9 +92,9 @@ def run_vet(root: Root, *, candidate_id: str, state_root: Path) -> VetRun:
         fields[rel] = item_fields
         file_digests[rel] = file_digest
         findings.extend((f, item) for f in result.findings)
-        if time.monotonic() >= budget.deadline or (
-            result.reason == "time-budget" and scan_budget != STATIC_BUDGET
-        ):
+        # A shortened scan that timed out keeps its own outcome; only the run deadline
+        # itself stops the items after it.
+        if time.monotonic() >= budget.deadline:
             budget.spent = True
 
     return VetRun(
@@ -375,6 +375,7 @@ def vet_report(
         and not findings
         and not voided
         and not coverage["partial"]
+        and not coverage["skipped"]
         and not gaps
         and not unread
     ):

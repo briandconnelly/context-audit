@@ -8,6 +8,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -100,7 +101,8 @@ def test_same_commit_twice_replaces_stage_with_fresh_extraction(root, github):
     assert first.candidate_id is not None
     generation = stages.locate(root, first.candidate_id)[2]["generation"]
     second = acquire.acquire(TARGET, root, endpoints)
-    assert second == first
+    assert replace(second, generation=None) == replace(first, generation=None)
+    assert second.generation is not None and second.generation != first.generation
     assert _stages(root) == [first.candidate_id]
     assert stages.locate(root, first.candidate_id)[2]["generation"] != generation
     assert _temps(root) == []

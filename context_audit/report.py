@@ -206,8 +206,8 @@ VET_EVIDENCE = (
     "`context-audit show FINDING_ID` in a separate terminal."
 )
 VET_EVIDENCE_NOT_KEPT = (
-    "A newer run or a removal replaced this candidate's stage while it was being "
-    "scanned, so the evidence for these findings was not kept."
+    "The evidence for these findings was not kept: the candidate's stage was replaced "
+    "or removed during the scan, or the evidence was too large to store."
 )
 VET_FORGOTTEN = "context-audit vet: the candidate was removed."
 VET_NOT_FORGOTTEN = "context-audit vet: no candidate has that ID."

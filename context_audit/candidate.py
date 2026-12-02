@@ -34,14 +34,23 @@ _UNSUPPORTED_KEYS = ("commands", "agents", "skills", "hooks", "outputStyles")
 _HOOKS = PurePosixPath("hooks/hooks.json")
 _DOT = PurePosixPath(".")
 # Top-level entries of a plugin root that the walker has a rule for, by layout; the rest
-# are counted in `other_files`.
+# are counted in `other_files`. A ruled name of another type (say, a regular file named
+# `skills`) is not read either, so it is counted too; a link or special entry under a
+# ruled name is counted as skipped instead.
 _PLUGIN_RULES = {
-    "claude-plugin": frozenset(
-        {".claude-plugin", ".mcp.json", "skills", "commands", "agents", "hooks", "CLAUDE.md",
-         "AGENTS.md"}
-    ),
-    "codex-plugin": frozenset({".codex-plugin", ".claude-plugin", ".mcp.json", "skills"}),
+    "claude-plugin": {
+        ".claude-plugin": "dir", ".mcp.json": "file", "skills": "dir", "commands": "dir",
+        "agents": "dir", "hooks": "dir", "CLAUDE.md": "file", "AGENTS.md": "file",
+    },
+    "codex-plugin": {
+        ".codex-plugin": "dir", ".claude-plugin": "dir", ".mcp.json": "file", "skills": "dir",
+    },
 }  # fmt: skip
+
+
+def _unread_top(layout: str, name: str, typ: str) -> bool:
+    want = _PLUGIN_RULES[layout].get(name)
+    return want is None or (typ != want and typ in ("file", "dir"))
 
 
 def _is_markdown(name: str) -> bool:
@@ -355,6 +364,26 @@ class _Walker:
             else:
                 self.other_files += 1
 
+    def components(self, folder: str, kind: str) -> None:
+        """Commands or agents: the files directly in the folder whose names end in exactly
+        `.md` are entry points, as the installed inventory reads them; every other Markdown
+        file below it is scanned as supporting material."""
+        for name, typ in self.listdir(PurePosixPath(folder)) or []:
+            below = PurePosixPath(folder, name)
+            if typ in ("link", "special"):
+                self.skipped[typ] += 1
+            elif typ == "dir":
+                if len(below.parts) > MAX_DEPTH:
+                    self.skipped["too-deep"] += 1
+                else:
+                    self.markdown(below, kind, "supporting")
+            elif name.endswith(".md"):
+                self.item(kind, "entry", PurePosixPath(name).stem, below)
+            elif _is_markdown(name):
+                self.item(kind, "supporting", PurePosixPath(name).stem, below)
+            else:
+                self.other_files += 1
+
     def odd(self, top: dict[str, str], name: str) -> bool:
         """Count a top-level link or special file the walker would have read."""
         typ = top.get(name)
@@ -421,7 +450,9 @@ class _Walker:
         data = self.read(_HOOKS, seen=False)
         if data is None:
             return
-        doc = _json(data)
+        doc, dropped = _bounded_events(_json(data))
+        if dropped:
+            self.skipped["malformed"] += dropped
         if not _hooks_bounded(doc):
             self.skipped["malformed"] += 1
             return
@@ -440,6 +471,15 @@ class _Walker:
             self.item("hook_prompt", "entry", "hooks", _HOOKS)
 
 
+def _bounded_events(doc: object) -> tuple[object, int]:
+    """doc without the hook events whose key is over MAX_HOOK_EVENT_CHARS (a key is part
+    of every locator of its prompts), and how many were dropped."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
+        return doc, 0
+    kept = {k: v for k, v in doc["hooks"].items() if len(str(k)) <= MAX_HOOK_EVENT_CHARS}
+    return {**doc, "hooks": kept}, len(doc["hooks"]) - len(kept)
+
+
 def _hooks_bounded(doc: object) -> bool:
     """Whether the locators `_hook_entries` would build for doc stay under
     MAX_HOOK_LOCATOR_CHARS: each prompt's locator holds its whole event key."""
@@ -448,7 +488,7 @@ def _hooks_bounded(doc: object) -> bool:
     total = 0
     for event, groups in doc["hooks"].items():
         if len(str(event)) > MAX_HOOK_EVENT_CHARS:
-            return False
+            return False  # _bounded_events drops these first
         if not isinstance(groups, list):
             continue
         count = sum(
@@ -501,7 +541,7 @@ def enumerate_candidate(root: Root, candidate_id: str) -> Enumeration:
             )
             walk.mcp(top)
         else:
-            walk.other_files += sum(name not in _PLUGIN_RULES[layout] for name in top)
+            walk.other_files += sum(_unread_top(layout, n, t) for n, t in top.items())
             walk.manifest(_MARKERS[layout])
             walk.odd(top, ".mcp.json")  # in a skill, the walk of the root counts it
             walk.mcp(top)
@@ -512,7 +552,7 @@ def enumerate_candidate(root: Root, candidate_id: str) -> Enumeration:
                     if typ in ("link", "special"):
                         walk.skipped[typ] += 1
                     elif typ == "dir":
-                        walk.markdown(PurePosixPath(folder), kind, "entry")
+                        walk.components(folder, kind)
                 walk.hooks(top)
                 for name in ("CLAUDE.md", "AGENTS.md"):
                     typ = top.get(name)
@@ -541,9 +581,12 @@ def item_fields(item: Item, data: bytes) -> list[Field]:
     if item.kind == "hook_prompt":
         # Enumerated for its prompts; if it now has none, or is too big to parse
         # safely, it was not assessed.
-        doc = _json(data)
-        if not _hooks_bounded(doc) or not _hook_entries(doc)[0]:
+        doc, _ = _bounded_events(_json(data))
+        prompts = _hook_entries(doc)[0] if _hooks_bounded(doc) else None
+        if not prompts:
             raise Skip("malformed")
+        sid = item.source_id
+        return [Field(sid, "hook_prompt", loc, p, i) for i, (loc, p) in enumerate(prompts)]
     return fields_from_bytes(item.source_id, item.kind, data)
 
 

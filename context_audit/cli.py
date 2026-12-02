@@ -873,8 +873,12 @@ def _vet_run(
 
 def _finding_records(run: vet.VetRun | None, candidate_id: str) -> list[dict]:
     records = []
+    seen: set[str] = set()
     if run is not None:
         for f, item in run.findings:
+            if f.finding_id in seen:
+                continue  # first occurrence wins, as in the report
+            seen.add(f.finding_id)
             result, digest = run.results[item.rel], run.file_digests[item.rel]
             records.append(
                 vet.finding_record(f, item, result, candidate_id=candidate_id, file_digest=digest)
@@ -889,6 +893,10 @@ def _vet_url(state_root: Path, results: list[SelfTest], got: acquire.Acquired) -
             located = stages.locate(state_root, got.candidate_id)
         except stages.StageError:  # forgotten or expired since it was published
             fetch = "staging-failed"
+        else:
+            if located[2]["generation"] != got.generation:
+                # Another run replaced the stage this run fetched.
+                located, fetch = None, "staging-failed"
     if located is None or got.candidate_id is None:
         if fetch == "ok":
             fetch = "staging-failed"

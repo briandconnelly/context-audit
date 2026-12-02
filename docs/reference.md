@@ -247,7 +247,7 @@ Executable code, command hooks and MCP servers are never judged: only the presen
 | Layout | Marker | What is read |
 | --- | --- | --- |
 | `skill` | `SKILL.md` at the root | the skill itself, and every other Markdown file below the root as supporting material |
-| `claude-plugin` | `.claude-plugin/plugin.json` | each `skills/*/SKILL.md`, every Markdown file under `commands/` and `agents/` at any depth, prompt hooks in `hooks/hooks.json`, and root `CLAUDE.md` and `AGENTS.md` read whole as instruction files are, plus supporting Markdown files below each skill |
+| `claude-plugin` | `.claude-plugin/plugin.json` | each `skills/*/SKILL.md`, the `.md` files directly in `commands/` and `agents/`, plus every other Markdown file under them as supporting material, prompt hooks in `hooks/hooks.json`, and root `CLAUDE.md` and `AGENTS.md` read whole as instruction files are, plus supporting Markdown files below each skill |
 | `codex-plugin` | `.codex-plugin/plugin.json` | each `skills/*/SKILL.md` and supporting Markdown files below each skill |
 
 A Markdown file is one whose name ends in `.md` in any case (`.md`, `.MD`, `.Md`); the names `SKILL.md`, `plugin.json`, `CLAUDE.md` and `AGENTS.md` must match exactly, as a host expects them.
@@ -255,16 +255,17 @@ A Markdown file is one whose name ends in `.md` in any case (`.md`, `.MD`, `.Md`
 A directory matching no layout is rejected as `no-layout` (the message names `--subpath` for a repository that holds several), and one matching more than one is rejected as `ambiguous-layout`.
 A `.claude-plugin/marketplace.json` alone is not a layout; beside a recognised one it is counted as an unsupported declaration.
 Entry points are the files a host loads by convention; supporting files, each read whole as one field and judged as a skill body is, are the ones a skill may tell the model to read, and the report counts the two roles separately.
-Every Markdown file under `commands/` and `agents/`, at any depth, is more than a host is known to load: installed `scan` reads only the top-level files, so the nested ones are extra coverage.
+Under `commands/` and `agents/`, only the files directly in the folder whose names end in exactly lowercase `.md` are entry points, as installed `scan` reads them; every other Markdown file there (nested, or with a suffix such as `.MD`) is more than a host is known to load, so it is scanned as a supporting file, and its findings are reported, but it does not count as an entry point.
 `status` is `scanned` only when at least one entry item was scanned or partly scanned; with a recognised layout and no entry item scanned it is `nothing-assessed`, even when supporting files were scanned, so an entry point padded past the size limit or made unreadable cannot buy a clean result.
 Findings from files that were scanned are reported whatever the status.
 
 What is counted but not judged: `declarations.command_hooks_present` is true when a recognised `hooks.json` declares at least one command hook (the command is never read as text or run; only prompt hooks are scanned), and `declarations.mcp_servers` counts the MCP server declarations in `.mcp.json` and `plugin.json` (servers are never started).
 `coverage.unsupported_declarations` counts what the command does not follow: the `commands`, `agents`, `skills`, `hooks` and `outputStyles` keys of a `plugin.json`, a string or array `mcpServers`, a hook of a type other than `prompt` or `command`, and a marketplace marker beside a recognised layout.
 A `plugin.json`, `.mcp.json` or `hooks.json` that is not the expected shape is counted `malformed`.
+In `hooks.json`, each event whose name is longer than 200 characters is dropped and counted `malformed` on its own; the rest of the document is read as usual, and it is rejected whole only if the locators of the prompts that remain would exceed 1,000,000 characters in all.
 `coverage.skipped_by_reason` also counts `link` (a symlink, never followed, even to a target inside the candidate), `special`, `too-large` (an archive member over 1,000,000 bytes that was not written), `too-many` (a directory with more than 10,000 entries), `too-deep` (a directory more than 12 levels below the root), `unreadable` and `budget` (a run budget that stopped the walk).
 In `vet DIR`, an item over 1,000,000 bytes is not counted `too-large`: it is counted `unreadable` under `coverage.entry` or `coverage.supporting`.
-`coverage.other_files` counts what the walker saw and did not read: every regular file that is not Markdown in the directories it walks, and, in a plugin, each top-level entry of the plugin root it has no rule for (a directory counts once and is not descended into), such as `output-styles/`, a `README.md` at the plugin root, or, in a `codex-plugin`, `commands/` and `agents/`.
+`coverage.other_files` counts what the walker saw and did not read: every regular file that is not Markdown in the directories it walks, and, in a plugin, each top-level entry of the plugin root it has no rule for or that is not of the type its rule reads (a directory counts once and is not descended into), such as a regular file named `skills` or `commands`, `output-styles/`, a `README.md` at the plugin root, or, in a `codex-plugin`, `commands/` and `agents/`.
 None of them is assessed, and the report says so whenever the count is not 0.
 
 The trust boundary for `vet DIR`: symlinks in the directories above the given path are the owner's own and are followed; the last component of the path, and everything below it, is untrusted.
@@ -307,7 +308,7 @@ What was read is the source archive for that commit, which can differ from what 
 
 The closed report is the same in both output modes: `mode` (`directory` or `url`), `status` (`scanned`, `nothing-assessed`, `layout-rejected` or `fetch-failed`), `layout`, `layout_error`, `candidate_id` (null when the fetch failed), `commit` (the 40-hex SHA the ref resolved to in `url` mode, or null), `fetch` (null for a directory candidate), `selftest` (one entry per entry point, as in `scan`, plus `vet`), `coverage`, `declarations`, `findings`, `voided` and `messages`.
 `coverage` counts entry and supporting items `scanned`, `partly_scanned`, `unreadable` and `not_scanned`, plus `skipped`, `skipped_by_reason`, `unsupported_declarations`, `other_files` and `partial`.
-The message that no directives were flagged in the files scanned appears only when `status` is `scanned`, there are no findings, no self-test failed, `coverage.partial` is false, and no item of either role is unreadable, partly scanned or not scanned; files counted in `coverage.other_files` do not withhold it.
+The message that no directives were flagged in the files scanned appears only when `status` is `scanned`, there are no findings, no self-test failed, `coverage.partial` is false, `coverage.skipped` is 0 (a skipped link, special file, oversized archive member, malformed manifest, unsupported declaration or budget stop may each hide an entry point), and no item of either role is unreadable, partly scanned or not scanned; files counted in `coverage.other_files` do not withhold it.
 When `status` is not `scanned`, a message says that no entry point of the candidate was assessed.
 Each finding carries its ID, `source`, `kind`, `role`, `surface`, `features` and `severity`; a name that is not a short plain identifier is replaced by its opaque source ID, and `messages` holds only fixed strings.
 No path, file body or remote text appears in the report.
@@ -316,6 +317,8 @@ A candidate's stage is `candidates/<candidate-id>/` under the state directory, i
 A directory candidate is not copied; the stage records its path.
 A URL stage keeps the unpacked tree, and each successful fetch replaces it with the freshly extracted tree: a stage already on disk is never reused in place of a new fetch.
 Every run, of either kind, gives the stage a new generation, and a run's findings are kept only if the stage still has that run's generation when the scan ends; when a newer run or a removal has replaced it, the report says the evidence was not kept.
+A `vet --url` run checks that the stage it is about to scan is the one it published; if a concurrent run of the same commit has replaced it, the fetch is reported as `staging-failed`.
+Each finding ID is recorded once, and `findings.json` is limited to 32 MiB, the size the reader accepts; when the records would be larger, none are kept and the report says that the evidence was not kept because it was replaced, removed, or too large to store.
 The state directory is trusted as the owner's own: `vet` checks that it and `candidates/` are owned by the user and are not symlinks, but a process running as the same user can change what is staged there, as it can change any of the owner's files.
 Findings are recorded in the stage's own `findings.json`, apart from the installed event log: `vet` writes nothing to `events.jsonl` or the counters, and the installed `scan` is unaffected.
 `show FINDING_ID` serves a candidate finding too: it re-reads the file under the same confinement, checks its digest against the record, and prints the spans; when the stage is gone, the file changed, or the finding no longer reproduces, the evidence is reported unavailable and the exit is 4.
