@@ -6,6 +6,10 @@ on its stdout and a zero exit, and only when the reply has exactly the documente
 Everything else is a fixed failure status. One monotonic deadline covers writing the
 request, reading the reply and waiting for exit. On every path the pipes are closed and the
 child is reaped; on every path but an accepted reply its whole process group is killed.
+
+With `--plugin`, it then reads the unpacked tree's two marketplace manifests (JSON, each
+under a byte cap, through the same no-follow handle the scan uses) to choose the subpath;
+only a fixed reason or a validated subpath comes out of that.
 """
 
 from __future__ import annotations
@@ -21,18 +25,21 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import stages
+from . import marketplace, stages
+from .candidate import CandidateError, Root, RunBudget
+from .marketplace import SelectionError
 from .report import FETCH_STATUSES
 from .state import StateError
 from .target import GITHUB_API, GITHUB_ARCHIVE, SHA, Target, subpath_text
 
 WORKER_SECONDS = 120.0
 REPLY_MAX_BYTES = 4096
+SELECT_SECONDS = 10.0
 
 _WORKER = Path(__file__).resolve().with_name("fetch_worker.py")
 _ENV_KEYS = ("SSL_CERT_FILE", "SSL_CERT_DIR")
 _REPLY_KEYS = {"status", "commit", "skipped"}
-_SKIP_KEYS = frozenset({"link", "special", "too-large"})
+_SKIP_KEYS = frozenset({"link", "special", "too-large", "manifest-dropped"})
 _STAGING_ERRORS = (stages.StageError, StateError, OSError)
 
 
@@ -43,6 +50,7 @@ class Acquired:
     candidate_id: str | None
     skipped: dict[str, int]
     generation: str | None = None  # the generation of the stage this run published
+    selection_error: str | None = None  # why --plugin selected nothing; no stage then
 
 
 def acquire(target: Target, state_root: Path, endpoints: tuple[str, str] | None = None) -> Acquired:
@@ -60,17 +68,29 @@ def acquire(target: Target, state_root: Path, endpoints: tuple[str, str] | None 
         reply = _supervise(_request(target, temp, api, archive), temp.parent)
         if isinstance(reply, str):
             return Acquired(reply, None, None, {})
-        status, commit, skipped = reply["status"], reply["commit"], reply["skipped"]
+        status, commit, skipped = reply["status"], reply["commit"], dict(reply["skipped"])
+        # Not a skip of its own: the member is already counted under its kind.
+        manifest_dropped = skipped.pop("manifest-dropped", 0) > 0
         if status != "ok":
             return Acquired(status, commit, None, skipped)
-        candidate_id = stages.url_id(target.owner, target.repo, commit, subpath_text(target))
+        subpath = subpath_text(target)
+        if target.plugin is not None:
+            if manifest_dropped:
+                return Acquired("ok", commit, None, skipped, selection_error="bad-manifest")
+            try:
+                subpath, declared = _select(temp, target.plugin)
+            except SelectionError as e:
+                return Acquired("ok", commit, None, skipped, selection_error=e.reason)
+            if declared:
+                skipped = {**skipped, "unsupported-declaration": declared}
+        candidate_id = stages.url_id(target.owner, target.repo, commit, subpath)
         try:
             generation = stages.publish(
                 state_root,
                 candidate_id,
                 temp,
                 commit=commit,
-                subpath=subpath_text(target),
+                subpath=subpath,
                 skipped=skipped,
             )
         except _STAGING_ERRORS:
@@ -81,6 +101,18 @@ def acquire(target: Target, state_root: Path, endpoints: tuple[str, str] | None 
         if not published:
             with suppress(*_STAGING_ERRORS):
                 stages.discard(temp)
+
+
+def _select(tree: Path, plugin: str) -> tuple[str, int]:
+    """The subpath of `plugin` in the unpacked tree, as `stages` takes it, and the count of
+    component fields its marketplace entries declare. A selected path is only a name here:
+    the scan opens it from the stage one component at a time, without following links."""
+    try:
+        with Root(tree, RunBudget(deadline=time.monotonic() + SELECT_SECONDS)) as root:
+            subpath, declared = marketplace.select(root, plugin)
+    except CandidateError:
+        raise SelectionError("bad-manifest") from None
+    return ("" if subpath is None else subpath.as_posix()), declared
 
 
 def _request(target: Target, dest: Path, api: str, archive: str) -> bytes:

@@ -133,7 +133,16 @@ DECIDER_UNUSABLE = (
 VET_MODES = ("directory", "url")
 VET_STATUSES = ("scanned", "nothing-assessed", "layout-rejected", "fetch-failed")
 VET_LAYOUTS = ("skill", "claude-plugin", "codex-plugin")
-VET_LAYOUT_ERRORS = ("not-a-directory", "no-layout", "ambiguous-layout")
+VET_LAYOUT_ERRORS = (
+    "not-a-directory",
+    "no-layout",
+    "ambiguous-layout",
+    "no-marketplace",
+    "bad-manifest",
+    "plugin-not-found",
+    "plugin-ambiguous",
+    "plugin-unsupported-source",
+)
 VET_SKIP_REASONS = (
     "link",
     "special",
@@ -187,7 +196,23 @@ VET_OTHER_FILES = (
 VET_NOTHING_ASSESSED = "No entry point of the candidate was assessed."
 VET_NO_LAYOUT = (
     "The directory is not a skill or a plugin this command recognizes. For a "
-    "repository that holds several, name one with --subpath."
+    "repository that holds several, name one with --subpath, or a marketplace "
+    "plugin with --plugin."
+)
+VET_NO_MARKETPLACE = "The repository has no marketplace manifest, so --plugin selects nothing."
+VET_BAD_MANIFEST = (
+    "A marketplace manifest in the repository is unreadable, not the expected shape, or "
+    "names one plugin twice, so no plugin was selected."
+)
+VET_PLUGIN_NOT_FOUND = "No marketplace manifest in the repository lists that plugin."
+VET_PLUGIN_AMBIGUOUS = (
+    "The repository's marketplace manifests give that plugin different sources, so it "
+    "was not scanned."
+)
+VET_PLUGIN_UNSUPPORTED_SOURCE = (
+    "The plugin's source is not a ./ path inside the fetched repository. Its source would "
+    "need another fetch, which this command does not make; vetting it is a separate "
+    "target that needs the owner's approval and its own pinned commit."
 )
 VET_AMBIGUOUS_LAYOUT = "The directory matches more than one layout, so it was not scanned."
 VET_NOT_A_DIRECTORY = (
@@ -196,7 +221,7 @@ VET_NOT_A_DIRECTORY = (
 VET_NOT_FETCHED = "The candidate was not fetched, so nothing was scanned."
 VET_USAGE = "context-audit vet: usage error; see `context-audit vet --help`."
 VET_BAD_TARGET = (
-    "context-audit vet: the URL, ref or subpath is not one this command "
+    "context-audit vet: the URL, ref, subpath or plugin is not one this command "
     "accepts. Only https://github.com/OWNER/REPO is supported; use "
     "`vet <dir>` for anything else."
 )
@@ -221,7 +246,9 @@ FIXED_MESSAGES = frozenset(
      NOT_FULLY_SCANNED, UNATTRIBUTED_OBSERVATIONS,
      VET_NONE_FLAGGED, VET_NOT_CLEARANCE, VET_ARCHIVE_SCOPE, VET_PARTIAL, VET_UNREAD,
      VET_SKIPPED, VET_OTHER_FILES, VET_NOTHING_ASSESSED, VET_NO_LAYOUT, VET_AMBIGUOUS_LAYOUT,
-     VET_NOT_A_DIRECTORY, VET_NOT_FETCHED, VET_EVIDENCE, VET_EVIDENCE_NOT_KEPT}
+     VET_NOT_A_DIRECTORY, VET_NOT_FETCHED, VET_NO_MARKETPLACE, VET_BAD_MANIFEST,
+     VET_PLUGIN_NOT_FOUND, VET_PLUGIN_AMBIGUOUS, VET_PLUGIN_UNSUPPORTED_SOURCE, VET_EVIDENCE,
+     VET_EVIDENCE_NOT_KEPT}
 )  # fmt: skip
 
 

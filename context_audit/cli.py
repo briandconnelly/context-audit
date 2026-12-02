@@ -804,6 +804,11 @@ def _vet_parser() -> argparse.ArgumentParser:
     p.add_argument("--url", default=None, help="https://github.com/OWNER/REPO")
     p.add_argument("--ref", default=None, help="a branch, tag or commit (needs --url)")
     p.add_argument("--subpath", default=None, help="a directory in the repository (needs --url)")
+    p.add_argument(
+        "--plugin",
+        default=None,
+        help="a plugin listed in the repository's marketplace manifest (needs --url)",
+    )
     p.add_argument("--forget", default=None, metavar="CANDIDATE_ID", help="remove a candidate")
     p.add_argument("--json", action="store_true", help="print only the closed report")
     return p
@@ -818,14 +823,16 @@ def _vet_args(args: argparse.Namespace) -> tuple[str | None, Target | None]:
     """The absolute candidate path or the parsed target; raises _VetUsage or TargetError."""
     if sum(a is not None for a in (args.dir, args.url, args.forget)) != 1:
         raise _VetUsage
-    if args.url is None and (args.ref is not None or args.subpath is not None):
+    if args.url is None and any(a is not None for a in (args.ref, args.subpath, args.plugin)):
+        raise _VetUsage
+    if args.subpath is not None and args.plugin is not None:
         raise _VetUsage
     if args.forget is not None:
         if args.json or not CANDIDATE_ID.fullmatch(args.forget):
             raise _VetUsage
         return None, None
     if args.url is not None:
-        return None, parse_target(args.url, args.ref, args.subpath)
+        return None, parse_target(args.url, args.ref, args.subpath, args.plugin)
     if not args.dir or "\0" in args.dir or ".." in args.dir.split(os.sep):
         raise _VetUsage
     return os.path.abspath(args.dir), None
@@ -888,6 +895,17 @@ def _finding_records(run: vet.VetRun | None, candidate_id: str) -> list[dict]:
 
 def _vet_url(state_root: Path, results: list[SelfTest], got: acquire.Acquired) -> dict:
     fetch, located = got.status, None
+    if fetch == "ok" and got.selection_error is not None:
+        return vet.vet_report(
+            mode="url",
+            candidate_id=None,
+            selftest=results,
+            run=None,
+            layout_error=got.selection_error,
+            fetch="ok",
+            commit=got.commit,
+            archive_skipped=got.skipped,
+        )
     if fetch == "ok" and got.candidate_id is not None:
         try:
             located = stages.locate(state_root, got.candidate_id)

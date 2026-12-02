@@ -460,6 +460,41 @@ def _mcp_file(walk: _Walk, root: Path, rel: Path, scope: str, projects: bool = F
         walk.add(Source(sid, "mcp_server", "", path, "configured", skipped or "malformed"))
 
 
+MAX_HOOK_LOCATOR_CHARS = 1_000_000  # event-key characters x hooks, before hooks are parsed
+MAX_HOOK_EVENT_CHARS = 200  # a longer event key is part of every locator of its prompts
+
+
+def _bounded_events(doc: object) -> tuple[object, int]:
+    """doc without the hook events whose key is over MAX_HOOK_EVENT_CHARS (a key is part
+    of every locator of its prompts), and how many were dropped."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
+        return doc, 0
+    kept = {k: v for k, v in doc["hooks"].items() if len(str(k)) <= MAX_HOOK_EVENT_CHARS}
+    return {**doc, "hooks": kept}, len(doc["hooks"]) - len(kept)
+
+
+def _hooks_bounded(doc: object) -> bool:
+    """Whether the locators `_hook_entries` would build for doc stay under
+    MAX_HOOK_LOCATOR_CHARS: each prompt's locator holds its whole event key."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
+        return True  # _hook_entries rejects it without building a locator
+    total = 0
+    for event, groups in doc["hooks"].items():
+        if len(str(event)) > MAX_HOOK_EVENT_CHARS:
+            return False  # _bounded_events drops these first
+        if not isinstance(groups, list):
+            continue
+        count = sum(
+            len(g["hooks"])
+            for g in groups
+            if isinstance(g, dict) and isinstance(g.get("hooks"), list)
+        )
+        total += len(str(event)) * count
+        if total > MAX_HOOK_LOCATOR_CHARS:
+            return False
+    return True
+
+
 def _hook_entries(doc: object) -> tuple[list[tuple[str, str]] | None, bool]:
     """(locator, prompt) pairs and whether any command hook exists; None when wrong-shaped."""
     if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
@@ -492,7 +527,12 @@ def _hooks(walk: _Walk, root: Path, prel: Path, name: str) -> None:
     except _Absent:
         return
     path = root / rel
-    prompts, commands = _hook_entries(_json(data)) if not skipped else (None, False)
+    doc, dropped = _bounded_events(_json(data)) if not skipped else (None, 0)
+    if dropped:
+        walk.skip("hook_prompt", name, path, "malformed", "event")
+    if not skipped and not _hooks_bounded(doc):
+        skipped = "malformed"
+    prompts, commands = _hook_entries(doc) if not skipped else (None, False)
     if prompts is None:
         walk.skip("hook_prompt", name, path, skipped or "malformed")
         return
@@ -1222,6 +1262,12 @@ def read_source(source: Source, *, max_bytes: int = DEFAULT_MAX_BYTES) -> tuple[
         return [], False
     if skipped:
         return [], False
+    if source.kind == "hook_prompt":
+        # Changed since enumeration into something it would have skipped whole: report it
+        # unreadable rather than as a clean scan of nothing.
+        doc, _ = _bounded_events(_json(data))
+        if not _hooks_bounded(doc) or _hook_entries(doc)[0] is None:
+            return [], False
     return fields_from_bytes(source.source_id, source.kind, data), True
 
 
@@ -1230,7 +1276,8 @@ def fields_from_bytes(source_id: str, kind: str, data: bytes) -> list[Field]:
     or "instruction_file"), from its bytes."""
     sid = source_id
     if kind == "hook_prompt":
-        prompts, _ = _hook_entries(_json(data))
+        doc, _ = _bounded_events(_json(data))
+        prompts = _hook_entries(doc)[0] if _hooks_bounded(doc) else None
         return [Field(sid, "hook_prompt", loc, p, i) for i, (loc, p) in enumerate(prompts or [])]
     text = data.decode("utf-8", errors="replace")
     if kind == "instruction_file":

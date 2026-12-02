@@ -18,12 +18,17 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from context_audit import inventory
-from context_audit.inventory import DEFAULT_MAX_BYTES, _hook_entries, _json, fields_from_bytes
+from context_audit.inventory import (
+    DEFAULT_MAX_BYTES,
+    _bounded_events,
+    _hook_entries,
+    _hooks_bounded,
+    _json,
+    fields_from_bytes,
+)
 from context_audit.text import Field
 
 MAX_DEPTH = 12  # directory levels below the candidate root; deeper is "too-deep"
-MAX_HOOK_LOCATOR_CHARS = 1_000_000  # event-key characters x hooks, before hooks are parsed
-MAX_HOOK_EVENT_CHARS = 200  # a longer event key is part of every locator of its prompts
 _MARKERS = {
     "skill": PurePosixPath("SKILL.md"),
     "claude-plugin": PurePosixPath(".claude-plugin/plugin.json"),
@@ -471,37 +476,6 @@ class _Walker:
                         self.skipped["unsupported-declaration"] += 1
         if prompts:
             self.item("hook_prompt", "entry", "hooks", _HOOKS)
-
-
-def _bounded_events(doc: object) -> tuple[object, int]:
-    """doc without the hook events whose key is over MAX_HOOK_EVENT_CHARS (a key is part
-    of every locator of its prompts), and how many were dropped."""
-    if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
-        return doc, 0
-    kept = {k: v for k, v in doc["hooks"].items() if len(str(k)) <= MAX_HOOK_EVENT_CHARS}
-    return {**doc, "hooks": kept}, len(doc["hooks"]) - len(kept)
-
-
-def _hooks_bounded(doc: object) -> bool:
-    """Whether the locators `_hook_entries` would build for doc stay under
-    MAX_HOOK_LOCATOR_CHARS: each prompt's locator holds its whole event key."""
-    if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
-        return True  # _hook_entries rejects it without building a locator
-    total = 0
-    for event, groups in doc["hooks"].items():
-        if len(str(event)) > MAX_HOOK_EVENT_CHARS:
-            return False  # _bounded_events drops these first
-        if not isinstance(groups, list):
-            continue
-        count = sum(
-            len(g["hooks"])
-            for g in groups
-            if isinstance(g, dict) and isinstance(g.get("hooks"), list)
-        )
-        total += len(str(event)) * count
-        if total > MAX_HOOK_LOCATOR_CHARS:
-            return False
-    return True
 
 
 def _marker(root: Root, rel: PurePosixPath) -> bool:

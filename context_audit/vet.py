@@ -243,6 +243,11 @@ _LAYOUT_MESSAGES = {
     "not-a-directory": report.VET_NOT_A_DIRECTORY,
     "no-layout": report.VET_NO_LAYOUT,
     "ambiguous-layout": report.VET_AMBIGUOUS_LAYOUT,
+    "no-marketplace": report.VET_NO_MARKETPLACE,
+    "bad-manifest": report.VET_BAD_MANIFEST,
+    "plugin-not-found": report.VET_PLUGIN_NOT_FOUND,
+    "plugin-ambiguous": report.VET_PLUGIN_AMBIGUOUS,
+    "plugin-unsupported-source": report.VET_PLUGIN_UNSUPPORTED_SOURCE,
 }
 
 
