@@ -425,6 +425,8 @@ class _Walker:
             self.mcp_servers += len(servers)
         elif isinstance(servers, (str, list)):
             self.skipped["unsupported-declaration"] += 1
+        elif "mcpServers" in doc:
+            self.skipped["malformed"] += 1  # a number, boolean or null declares nothing usable
 
     def mcp(self, top: dict[str, str]) -> None:
         if top.get(".mcp.json") != "file":

@@ -210,6 +210,15 @@ def test_unsupported_declarations_counted(tmp_path, key):
     assert enum(root).skipped == {"unsupported-declaration": 1}
 
 
+@pytest.mark.parametrize("value", [7, 1.5, True, False, None])
+def test_plugin_json_mcp_servers_of_another_type_is_malformed(tmp_path, value):
+    # A wrong-shaped declaration must leave a count, or the report could read as complete.
+    root = plugin(tmp_path, {"name": "p", "mcpServers": value})
+    e = enum(root)
+    assert e.mcp_servers == 0
+    assert e.skipped == {"malformed": 1}
+
+
 def test_plugin_json_not_an_object_is_malformed(tmp_path):
     root = plugin(tmp_path, [1, 2])
     e = enum(root)
