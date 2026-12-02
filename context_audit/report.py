@@ -129,13 +129,94 @@ SECOND_OPINION = (
 DECIDER_UNUSABLE = (
     "A decider is configured but its settings are unusable, so no second opinion was taken."
 )
+# The `vet` vocabulary.
+VET_MODES = ("directory", "url")
+VET_STATUSES = ("scanned", "nothing-assessed", "layout-rejected", "fetch-failed")
+VET_LAYOUTS = ("skill", "claude-plugin", "codex-plugin")
+VET_LAYOUT_ERRORS = ("not-a-directory", "no-layout", "ambiguous-layout")
+VET_SKIP_REASONS = (
+    "link",
+    "special",
+    "too-large",
+    "too-many",
+    "too-deep",
+    "unreadable",
+    "malformed",
+    "unsupported-declaration",
+    "budget",
+)
+FETCH_STATUSES = (
+    "ok",
+    "not-found",
+    "rate-limited",
+    "transport-failed",
+    "too-large",
+    "timeout",
+    "archive-malformed",
+    "staging-failed",
+    "worker-failed",
+)
+VET_SOURCE_ID = re.compile(r"^src-[0-9a-f]{16}$")
+CANDIDATE_ID = re.compile(r"^c-[0-9a-f]{16}$")
+
+VET_NONE_FLAGGED = "No directives were flagged in the files scanned."
+VET_NOT_CLEARANCE = (
+    "This is not an installation clearance. Executable code and MCP "
+    "server behavior were not assessed."
+)
+VET_ARCHIVE_SCOPE = (
+    "The commit is the one GitHub reported. What was read is the source "
+    "archive for that commit, which can differ from what a host installs."
+)
+VET_PARTIAL = (
+    "A limit stopped the scan before the whole candidate was read. A missing "
+    "finding in the part not read is not evidence that nothing is there."
+)
+VET_UNREAD = (
+    "Some files could not be read. A missing finding in them is not evidence that nothing is there."
+)
+VET_SKIPPED = (
+    "Some entries were skipped: links, special files, oversized files, or "
+    "declarations this command does not follow. They were not assessed."
+)
+VET_NOTHING_ASSESSED = "No file of the candidate was assessed."
+VET_NO_LAYOUT = (
+    "The directory is not a skill or a plugin this command recognizes. For a "
+    "repository that holds several, name one with --subpath."
+)
+VET_AMBIGUOUS_LAYOUT = "The directory matches more than one layout, so it was not scanned."
+VET_NOT_A_DIRECTORY = (
+    "The candidate is not a directory, or the last component of its path is a symlink."
+)
+VET_NOT_FETCHED = "The candidate was not fetched, so nothing was scanned."
+VET_USAGE = "context-audit vet: usage error; see `context-audit vet --help`."
+VET_BAD_TARGET = (
+    "context-audit vet: the URL, ref or subpath is not one this command "
+    "accepts. Only https://github.com/OWNER/REPO is supported; use "
+    "`vet <dir>` for anything else."
+)
+VET_STATE_UNUSABLE = "context-audit vet: the state directory is unusable."
+VET_EVIDENCE = (
+    "To see the evidence for a finding, the owner runs "
+    "`context-audit show FINDING_ID` in a separate terminal."
+)
+VET_EVIDENCE_NOT_KEPT = (
+    "The candidate's stage was removed while it was being scanned, "
+    "so the evidence for these findings was not kept."
+)
+VET_FORGOTTEN = "context-audit vet: the candidate was removed."
+VET_NOT_FORGOTTEN = "context-audit vet: no candidate has that ID."
+
 FIXED_MESSAGES = frozenset(
     {SECOND_OPINION, DECIDER_UNUSABLE,
      VOIDED_MESSAGE, TOTAL_UNKNOWN, NOTHING_OBSERVED, MCP_NOT_LISTED, PI_METADATA_SCANNED,
      LOG_TRIMMED, NAMES_NOTE,
      INVESTIGATE, CAPABILITY_SCOPE, CODEX_CAPABILITY, PI_CAPABILITY, VERSION_UNKNOWN,
      PI_CAPABILITY_SCOPE, PI_VERSION_UNKNOWN,
-     NOT_FULLY_SCANNED, UNATTRIBUTED_OBSERVATIONS}
+     NOT_FULLY_SCANNED, UNATTRIBUTED_OBSERVATIONS,
+     VET_NONE_FLAGGED, VET_NOT_CLEARANCE, VET_ARCHIVE_SCOPE, VET_PARTIAL, VET_UNREAD,
+     VET_SKIPPED, VET_NOTHING_ASSESSED, VET_NO_LAYOUT, VET_AMBIGUOUS_LAYOUT,
+     VET_NOT_A_DIRECTORY, VET_NOT_FETCHED, VET_EVIDENCE, VET_EVIDENCE_NOT_KEPT}
 )  # fmt: skip
 
 
