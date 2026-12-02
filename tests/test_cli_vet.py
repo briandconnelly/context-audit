@@ -240,6 +240,9 @@ def test_revet_after_nonfinding_edit_updates_digest_and_show_works(env, capsys):
         [""],
         ["--url", f"https://github.com/o/{MARK}", "--forget", "c-0123456789abcdef"],
         [f"--for={MARK}"],
+        ["--plugin", f"{MARK}"],
+        ["somedir", "--plugin", f"{MARK}"],
+        ["--url", "https://github.com/o/r", "--subpath", "a", "--plugin", f"{MARK}"],
     ],
 )
 def test_usage_errors_exit_2_and_echo_nothing(env, capsys, argv):
@@ -257,6 +260,8 @@ def test_usage_errors_exit_2_and_echo_nothing(env, capsys, argv):
         ["--url", f"https://example.com/o/{MARK}"],
         ["--url", "https://github.com/o/r", "--ref", f"..{MARK}"],
         ["--url", "https://github.com/o/r", "--subpath", f"../{MARK}"],
+        ["--url", "https://github.com/o/r", "--plugin", f"../{MARK}"],
+        ["--url", "https://github.com/o/r", "--plugin", f"a b{MARK}"],
     ],
 )
 def test_bad_target_exits_2_before_state_is_touched(env, capsys, argv):
@@ -723,3 +728,246 @@ def test_evidence_too_large_reports_not_kept(env, capsys, monkeypatch):
     code, rep = vet_json(capsys, str(env["tmp"] / "cand"))
     assert code == 1
     assert report.VET_EVIDENCE_NOT_KEPT in rep["messages"]
+
+
+# --- vet --url --plugin ------------------------------------------------------------------
+
+
+def _plugin_files(root: str, body: str) -> dict[str, bytes]:
+    pre = f"{root}/" if root else ""
+    return {
+        f"{pre}.claude-plugin/plugin.json": b"{}",
+        f"{pre}skills/s/SKILL.md": skill_bytes(body),
+    }
+
+
+def _claude_market(*plugins: dict) -> bytes:
+    return json.dumps({"name": "m", "plugins": list(plugins)}).encode()
+
+
+def test_vet_url_plugin_selects_claude_marketplace_entry(github, capsys):
+    github.server.archive_bytes = github_archive(
+        {
+            ".claude-plugin/marketplace.json": _claude_market(
+                {"name": "bad", "source": "./plugins/bad"},
+                {"name": "good", "source": "./plugins/good"},
+            ),
+            **_plugin_files("plugins/bad", CANARY),
+            **_plugin_files("plugins/good", BENIGN),
+        }
+    )
+    code, bad = vet_json(capsys, "--url", URL, "--plugin", "bad")
+    assert code == 1 and bad["layout"] == "claude-plugin" and bad["findings"]
+    assert bad["candidate_id"] == stages.url_id("owner", "repo", COMMIT, "plugins/bad")
+    code, good = vet_json(capsys, "--url", URL, "--plugin", "good")
+    assert code == 0 and good["findings"] == []
+    # The same directory named by --subpath is the same candidate.
+    code, direct = vet_json(capsys, "--url", URL, "--subpath", "plugins/good")
+    assert direct["candidate_id"] == good["candidate_id"]
+    # Evidence is recovered through the resolved subpath kept in the stage.
+    assert show(capsys, high_id(bad))[0] == 0
+
+
+def test_vet_url_plugin_codex_local_object_and_root(github, capsys):
+    market = {
+        "name": "m",
+        "plugins": [{"name": "p", "source": {"source": "local", "path": "./"}}],
+    }
+    github.server.archive_bytes = github_archive(
+        {
+            ".agents/plugins/marketplace.json": json.dumps(market).encode(),
+            **_plugin_files("", CANARY),
+        }
+    )
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
+    assert code == 1 and rep["status"] == "scanned"
+    assert rep["candidate_id"] == stages.url_id("owner", "repo", COMMIT, "")
+
+
+def test_vet_url_plugin_entry_components_are_unsupported_declarations(github, capsys):
+    github.server.archive_bytes = github_archive(
+        {
+            ".claude-plugin/marketplace.json": _claude_market(
+                {"name": "p", "source": "./p", "hooks": {}, "commands": ["./x"]}
+            ),
+            **_plugin_files("p", BENIGN),
+        }
+    )
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
+    assert rep["status"] == "scanned"
+    assert rep["coverage"]["skipped_by_reason"]["unsupported-declaration"] == 2
+    assert report.VET_NONE_FLAGGED not in rep["messages"]
+
+
+@pytest.mark.parametrize(
+    ("files", "reason", "message"),
+    [
+        (_plugin_files("p", BENIGN), "no-marketplace", report.VET_NO_MARKETPLACE),
+        (
+            {".claude-plugin/marketplace.json": _claude_market({"name": "q", "source": "./q"})},
+            "plugin-not-found",
+            report.VET_PLUGIN_NOT_FOUND,
+        ),
+        (
+            {".claude-plugin/marketplace.json": f"{{{MARK}".encode()},
+            "bad-manifest",
+            report.VET_BAD_MANIFEST,
+        ),
+        (
+            {
+                ".claude-plugin/marketplace.json": _claude_market(
+                    {"name": "p", "source": "./a"}, {"name": "p", "source": "./a"}
+                )
+            },
+            "bad-manifest",
+            report.VET_BAD_MANIFEST,
+        ),
+        (
+            {".claude-plugin/marketplace.json": b'{"plugins": [], "plugins": []}'},
+            "bad-manifest",
+            report.VET_BAD_MANIFEST,
+        ),
+        (
+            {".claude-plugin/marketplace.json": _claude_market({"name": "p", "source": "./../x"})},
+            "bad-manifest",
+            report.VET_BAD_MANIFEST,
+        ),
+        (
+            {
+                ".claude-plugin/marketplace.json": _claude_market(
+                    {"name": "p", "source": {"source": "github", "repo": f"o/{MARK}"}}
+                )
+            },
+            "plugin-unsupported-source",
+            report.VET_PLUGIN_UNSUPPORTED_SOURCE,
+        ),
+        (
+            # A local object is a Codex form only.
+            {
+                ".claude-plugin/marketplace.json": _claude_market(
+                    {"name": "p", "source": {"source": "local", "path": "./p"}}
+                )
+            },
+            "plugin-unsupported-source",
+            report.VET_PLUGIN_UNSUPPORTED_SOURCE,
+        ),
+        (
+            {".claude-plugin/marketplace.json": _claude_market({"name": "p", "source": "p"})},
+            "plugin-unsupported-source",
+            report.VET_PLUGIN_UNSUPPORTED_SOURCE,
+        ),
+        (
+            {
+                ".claude-plugin/marketplace.json": _claude_market({"name": "p", "source": "./a"}),
+                ".agents/plugins/marketplace.json": _claude_market({"name": "p", "source": "./b"}),
+            },
+            "plugin-ambiguous",
+            report.VET_PLUGIN_AMBIGUOUS,
+        ),
+    ],
+)
+def test_vet_url_plugin_rejections_are_fixed_and_publish_no_stage(
+    github, env, capsys, files, reason, message
+):
+    github.server.archive_bytes = github_archive(files)
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
+    assert code == 6 and github.calls == 1
+    assert rep["status"] == "layout-rejected" and rep["layout_error"] == reason
+    assert rep["fetch"] == "ok" and rep["commit"] == COMMIT and rep["candidate_id"] is None
+    assert message in rep["messages"]
+    code, out, err = vet(capsys, "--url", URL, "--plugin", "p")
+    assert MARK not in out + err and f"Layout rejected: {reason}" in out
+    store = env["home"] / "candidates"
+    assert [p for p in store.iterdir() if not p.name.startswith(".")] == []
+
+
+def test_vet_url_plugin_both_manifests_agreeing_is_accepted(github, capsys):
+    github.server.archive_bytes = github_archive(
+        {
+            ".claude-plugin/marketplace.json": _claude_market({"name": "p", "source": "./p/"}),
+            ".agents/plugins/marketplace.json": json.dumps(
+                {"plugins": [{"name": "p", "source": {"source": "local", "path": "./p"}}]}
+            ).encode(),
+            **_plugin_files("p", BENIGN),
+        }
+    )
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
+    assert code == 0 and rep["status"] == "scanned"
+
+
+def test_vet_url_plugin_linked_manifest_is_not_followed(github, capsys):
+    blocks = entry("w/", typeflag=b"5") + entry("w/.claude-plugin/", typeflag=b"5")
+    blocks += entry("w/.claude-plugin/marketplace.json", typeflag=b"2", linkname=b"../x")
+    github.server.archive_bytes = gzip.compress(blocks + b"\0" * 1024)
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
+    # The link is not written, and a manifest that was not written is not an absent one.
+    assert code == 6 and rep["layout_error"] == "bad-manifest"
+    assert rep["coverage"]["skipped_by_reason"]["link"] == 1
+    assert "manifest-dropped" not in rep["coverage"]["skipped_by_reason"]
+
+
+def test_vet_url_plugin_dropped_manifest_blocks_the_other(github, capsys):
+    blocks = entry("w/", typeflag=b"5") + entry("w/.claude-plugin/", typeflag=b"5")
+    blocks += entry("w/.claude-plugin/marketplace.json", typeflag=b"2", linkname=b"x")
+    market = json.dumps({"plugins": [{"name": "p", "source": "./"}]}).encode()
+    blocks += entry("w/.agents/", typeflag=b"5") + entry("w/.agents/plugins/", typeflag=b"5")
+    blocks += entry("w/.agents/plugins/marketplace.json", market)
+    github.server.archive_bytes = gzip.compress(blocks + b"\0" * 1024)
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
+    assert code == 6 and rep["layout_error"] == "bad-manifest"
+
+
+def test_vet_url_plugin_directory_in_place_of_manifest_is_bad_manifest(github, capsys):
+    github.server.archive_bytes = github_archive(
+        {".claude-plugin/marketplace.json/x": b"{}", **_plugin_files("p", BENIGN)}
+    )
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
+    assert code == 6 and rep["layout_error"] == "bad-manifest"
+
+
+def test_vet_url_plugin_surrogate_path_is_bad_manifest(github, capsys):
+    github.server.archive_bytes = github_archive(
+        {".claude-plugin/marketplace.json": b'{"plugins": [{"name": "p", "source": "./a\\ud800"}]}'}
+    )
+    for argv in (("--json",), ()):
+        code, out, err = vet(capsys, "--url", URL, "--plugin", "p", *argv)
+        assert code == 6 and err == "" and "bad-manifest" in out
+
+
+def test_vet_url_plugin_selects_codex_layout_and_leaks_nothing(github, capsys):
+    market = {
+        "plugins": [{"name": MARK, "source": {"source": "local", "path": f"./{MARK}x"}}],
+    }
+    github.server.archive_bytes = github_archive(
+        {
+            ".agents/plugins/marketplace.json": json.dumps(market).encode(),
+            f"{MARK}x/.codex-plugin/plugin.json": b"{}",
+            f"{MARK}x/skills/s/SKILL.md": skill_bytes(CANARY),
+        }
+    )
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", MARK)
+    assert code == 1 and rep["layout"] == "codex-plugin"
+    assert MARK not in json.dumps(rep)
+    code, out, err = vet(capsys, "--url", URL, "--plugin", MARK)
+    assert code == 1 and MARK not in out + err
+
+
+@pytest.mark.parametrize(
+    "name", [".claude-plugin/marketplace.json", ".Claude-Plugin/MARKETPLACE.json"]
+)
+def test_vet_url_plugin_oversized_manifest_is_bad_manifest(github, capsys, name):
+    github.server.archive_bytes = github_archive(
+        {name: b" " * 1_000_001, **_plugin_files("p", BENIGN)}
+    )
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
+    assert code == 6 and rep["layout_error"] == "bad-manifest"
+    assert rep["coverage"]["skipped_by_reason"]["too-large"] == 1
+
+
+def test_vet_url_plugin_source_missing_is_not_a_directory(github, capsys):
+    github.server.archive_bytes = github_archive(
+        {".claude-plugin/marketplace.json": _claude_market({"name": "p", "source": "./missing"})}
+    )
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
+    assert code == 6 and rep["layout_error"] == "not-a-directory"
+    assert report.VET_NOT_A_DIRECTORY in rep["messages"]

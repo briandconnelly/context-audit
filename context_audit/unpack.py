@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from context_audit.target import MARKETPLACE_MANIFESTS
 from context_audit.tarstream import ArchiveError, Member, TarLimits, members
 
 _CHUNK = 64 * 1024
@@ -48,6 +49,11 @@ class _Seen:
 
 def _fold(component: str) -> str:
     return unicodedata.normalize("NFC", component).casefold()
+
+
+# A marketplace manifest that is not written must not read as an absent one, in any
+# spelling a case-insensitive or normalizing file system would serve as it.
+_MANIFEST_PARTS = frozenset(tuple(_fold(p) for p in m.parts) for m in MARKETPLACE_MANIFESTS)
 
 
 class _Names:
@@ -166,11 +172,15 @@ def _unpack(stream: BinaryIO, root: int, limits: Limits) -> Unpacked:
     while (item := _next(entries)) is not None:
         member, read = item
         parts = names.claim(member)
+        dropped = None
         if member.kind in ("link", "special"):
-            skipped[member.kind] = skipped.get(member.kind, 0) + 1
-            continue
-        if member.kind == "file" and member.size > limits.file_bytes:
-            skipped["too-large"] = skipped.get("too-large", 0) + 1
+            dropped = member.kind
+        elif member.kind == "file" and member.size > limits.file_bytes:
+            dropped = "too-large"
+        if dropped is not None:
+            skipped[dropped] = skipped.get(dropped, 0) + 1
+            if tuple(_fold(p) for p in parts) in _MANIFEST_PARTS:
+                skipped["manifest-dropped"] = skipped.get("manifest-dropped", 0) + 1
             continue
         if member.kind == "dir":
             try:

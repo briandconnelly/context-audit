@@ -231,13 +231,13 @@ The forms are:
 
 ```sh
 context-audit vet DIR [--json]
-context-audit vet --url https://github.com/OWNER/REPO [--ref REF] [--subpath PATH] [--json]
+context-audit vet --url https://github.com/OWNER/REPO [--ref REF] [--subpath PATH | --plugin NAME] [--json]
 context-audit vet --forget CANDIDATE_ID
 ```
 
-Exactly one of `DIR`, `--url` and `--forget` is required; `--ref` and `--subpath` need `--url`; `--forget` takes no `--json`.
+Exactly one of `DIR`, `--url` and `--forget` is required; `--ref`, `--subpath` and `--plugin` need `--url`, and `--subpath` and `--plugin` exclude each other; `--forget` takes no `--json`.
 A `DIR` with a `..` component, and any other rejected combination, is a usage error: a fixed message on standard error, exit 2, and no argument echoed back.
-Only `https://github.com/OWNER/REPO` is accepted as a URL (with an optional trailing `/` or `.git`); any other URL, ref or subpath is a usage error with its own fixed message, checked before the state directory is opened.
+Only `https://github.com/OWNER/REPO` is accepted as a URL (with an optional trailing `/` or `.git`); any other URL, ref, subpath or plugin name (a plugin name is 1 to 64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit) is a usage error with its own fixed message, checked before the state directory is opened.
 
 **A result with no findings is not an installation clearance.**
 The report always says so, in fixed words.
@@ -253,7 +253,7 @@ Executable code, command hooks and MCP servers are never judged: only the presen
 
 A Markdown file is one whose name ends in `.md` in any case (`.md`, `.MD`, `.Md`); the names `SKILL.md`, `plugin.json`, `CLAUDE.md` and `AGENTS.md` must match exactly, as a host expects them.
 
-A directory matching no layout is rejected as `no-layout` (the message names `--subpath` for a repository that holds several), and one matching more than one is rejected as `ambiguous-layout`.
+A directory matching no layout is rejected as `no-layout` (the message names `--subpath` and `--plugin` for a repository that holds several), and one matching more than one is rejected as `ambiguous-layout`.
 A `.claude-plugin/marketplace.json` alone is not a layout; beside a recognised one it is counted as an unsupported declaration.
 Entry points are the files a host loads by convention; supporting files, each read whole as one field and judged as a skill body is, are the ones a skill may tell the model to read, and the report counts the two roles separately.
 Under `commands/` and `agents/`, only the files directly in the folder whose names end in exactly lowercase `.md` are entry points, as installed `scan` reads them; every other Markdown file there (nested, or with a suffix such as `.MD`) is more than a host is known to load, so it is scanned as a supporting file, and its findings are reported, but it does not count as an entry point.
@@ -261,7 +261,7 @@ Under `commands/` and `agents/`, only the files directly in the folder whose nam
 Findings from files that were scanned are reported whatever the status.
 
 What is counted but not judged: `declarations.command_hooks_present` is true when a recognised `hooks.json` declares at least one command hook (the command is never read as text or run; only prompt hooks are scanned), and `declarations.mcp_servers` counts the MCP server declarations in `.mcp.json` and `plugin.json` (servers are never started).
-`coverage.unsupported_declarations` counts what the command does not follow: the `commands`, `agents`, `skills`, `hooks` and `outputStyles` keys of a `plugin.json`, a string or array `mcpServers`, a hook of a type other than `prompt` or `command`, and a marketplace marker beside a recognised layout.
+`coverage.unsupported_declarations` counts what the command does not follow: the `commands`, `agents`, `skills`, `hooks` and `outputStyles` keys of a `plugin.json`, a string or array `mcpServers`, a hook of a type other than `prompt` or `command`, a marketplace marker beside a recognised layout, and each component field of the marketplace entries `--plugin` selected.
 A `plugin.json`, `.mcp.json` or `hooks.json` that is not the expected shape is counted `malformed`.
 In `hooks.json`, each event whose name is longer than 200 characters is dropped and counted `malformed` on its own; the rest of the document is read as usual, and it is rejected whole only if the locators of the prompts that remain would exceed 1,000,000 characters in all.
 `coverage.skipped_by_reason` also counts `link` (a symlink, never followed, even to a target inside the candidate), `special`, `too-large` (an archive member over 1,000,000 bytes that was not written), `too-many` (a directory with more than 10,000 entries), `too-deep` (a directory more than 12 levels below the root), `unreadable` and `budget` (a run budget that stopped the walk).
@@ -272,6 +272,14 @@ None of them is assessed, and the report says so whenever the count is not 0.
 The trust boundary for `vet DIR`: symlinks in the directories above the given path are the owner's own and are followed; the last component of the path, and everything below it, is untrusted.
 The root is opened once, as given, and held; every listing and read walks from that handle one component at a time without following a link, and a symlinked last component is rejected as `not-a-directory`.
 For a URL candidate the unpacked tree is the root and `--subpath` is walked from it the same way.
+
+`--plugin NAME` selects a plugin from the repository's marketplace manifests after the fetch, and makes no further request.
+It reads `.claude-plugin/marketplace.json` (Claude Code) and `.agents/plugins/marketplace.json` (Codex), each at most 1,000,000 bytes, without following a link, and looks up the entries whose `name` is exactly `NAME`.
+A source is followed only when it is a path inside the fetched archive: a string starting with `./`, or `.` for the repository root, in either manifest, and in the Codex manifest also `{"source": "local", "path": "./..."}`; the path is checked as `--subpath` is, and the selected directory is then walked from the unpacked tree one component at a time without following a link.
+The rejections are layout errors, with `fetch` `ok`, the commit, and no candidate stage: `no-marketplace` (neither manifest exists), `bad-manifest` (a manifest that is unreadable, a link, a directory, an archive member that was not written, not JSON, has a duplicate key, lacks a `plugins` list of named entries, names one plugin twice, or gives a path outside the archive), `plugin-not-found`, `plugin-ambiguous` (the two manifests give different paths), and `plugin-unsupported-source`: any other source, such as `github`, `url`, `git-subdir`, `npm`, `archive` or `command`, or a bare name under `metadata.pluginRoot`.
+A source in another repository is a new target: it needs the owner's approval and its own pinned commit, and the command does not fetch it.
+The candidate is keyed by the resolved subpath, so `--plugin` and the `--subpath` it resolves to give the same candidate ID.
+A marketplace entry can declare components itself (`commands`, `agents`, `skills`, `hooks`, `outputStyles`, `themes`, `mcpServers`, `lspServers`), which a host combines with the plugin's own manifest; the command does not follow them, and counts each as an unsupported declaration.
 
 The budgets, across the whole run unless stated:
 
