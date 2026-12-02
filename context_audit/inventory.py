@@ -1222,24 +1222,28 @@ def read_source(source: Source, *, max_bytes: int = DEFAULT_MAX_BYTES) -> tuple[
         return [], False
     if skipped:
         return [], False
-    sid = source.source_id
-    if source.kind == "hook_prompt":
+    return fields_from_bytes(source.source_id, source.kind, data), True
+
+
+def fields_from_bytes(source_id: str, kind: str, data: bytes) -> list[Field]:
+    """The fields of a file of the given kind ("skill", "command", "agent", "hook_prompt"
+    or "instruction_file"), from its bytes."""
+    sid = source_id
+    if kind == "hook_prompt":
         prompts, _ = _hook_entries(_json(data))
-        return [
-            Field(sid, "hook_prompt", loc, p, i) for i, (loc, p) in enumerate(prompts or [])
-        ], True
+        return [Field(sid, "hook_prompt", loc, p, i) for i, (loc, p) in enumerate(prompts or [])]
     text = data.decode("utf-8", errors="replace")
-    if source.kind == "instruction_file":
+    if kind == "instruction_file":
         # A host hands the whole file to the model, so it is one field: read as a skill,
         # a leading `---` block would be cut out and its lines scanned apart from the rest.
-        return ([Field(sid, "skill", "body", text, 0)] if text else []), True
+        return [Field(sid, "skill", "body", text, 0)] if text else []
     description, unparsed, body = _split_frontmatter(text)
     fields: list[Field] = []
     for surface, locator, text in (
         ("frontmatter", "frontmatter.description", description),
         ("frontmatter", "frontmatter.unparsed", unparsed),
-        (_BODY_SURFACE[source.kind], "body", body),
+        (_BODY_SURFACE[kind], "body", body),
     ):
         if text:
             fields.append(Field(sid, surface, locator, text, len(fields)))
-    return fields, True
+    return fields

@@ -63,6 +63,18 @@ Select `auditing-third-party-context` explicitly through the Codex skill picker,
 The skill runs the scan and walks you through the results and coverage gaps.
 From your terminal, use `context-audit scan --codex` for Codex, `context-audit scan` for Claude Code, or `context-audit scan --pi` for pi.
 
+**Vet something before you install it.**
+Point `vet` at a skill or plugin directory you haven't installed, or at a public GitHub repository:
+
+```sh
+context-audit vet /path/to/skill-or-plugin
+context-audit vet --url https://github.com/OWNER/REPO
+```
+
+`--json` prints the closed report, and `context-audit vet --forget CANDIDATE_ID` removes a kept candidate.
+The URL form fetches a pinned commit from public GitHub only, with no credentials.
+A result with no findings is not an installation clearance: executable code, command hooks and MCP servers are never judged (only command-hook presence and the number of MCP server declarations are reported, and other files that are not read are counted), and the scanner's recall on unseen text is partial (the measured figures are in the [reference](docs/reference.md)).
+
 **When a warning appears.** During a session you might see:
 
 ```text
@@ -133,6 +145,7 @@ It's a tripwire, not a guard.
 - **It covers some sources, not all.** The pi extension scans MCP tool descriptions and server instructions during sessions, but not the descriptions of tools that other extensions register. The tools each host ships for web fetches and file reads, and a skill's supporting files, are outside coverage.
 - **It's English-first.** Instructions in other languages are mostly missed.
 - **It misses some, and flags some harmless text.** On three test sets of hidden instructions, each written by a different author, it flagged between 55% and 88% as high.
+- **Vetting is not an install decision.** `context-audit vet` reads a candidate's text before you install it; a clean report never means safe to install.
 
 The details, and the caveats on those numbers, are in the [reference](docs/reference.md).
 
