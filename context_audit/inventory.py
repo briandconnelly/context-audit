@@ -193,8 +193,8 @@ class _Walk:
         return _read(root, rel, DEFAULT_MAX_BYTES)
 
     def spend(self) -> None:
-        """Count one file read, or one directory listed in a recursive walk, against
-        MAX_FILES; raises _Full once it is spent."""
+        """Count one file read, or one directory listed by a walk that can recurse,
+        against MAX_FILES; raises _Full once it is spent."""
         self.files += 1
         if self.files > MAX_FILES:
             raise _Full
@@ -712,6 +712,7 @@ def _pi_skill_tree(
     SKILL.md is one skill and is not searched further; other directories are searched
     recursively. A standalone .md file is a skill only directly in a pi skills directory
     (mode "pi"), or only below the top of an Agent Skills directory (mode "agents")."""
+    walk.spend()  # a tree of nothing but directories must still run out of budget
     listed = walk.entries(root, rel, "skill")
     marker = next((e for e in listed if e.name == "SKILL.md"), None)
     if marker is not None and not marker.is_dir(follow_symlinks=False):
@@ -737,6 +738,7 @@ def _pi_prompts(
     """Prompt templates (commands): the .md files of root/rel. A conventional prompts
     directory loads direct children only (prompt-templates.md); a directory named in
     settings or a package is searched recursively (collectFiles in package-manager.js)."""
+    walk.spend()  # a tree of nothing but directories must still run out of budget
     dirs, files = _pi_children(walk, root, rel, "command", bound=bound)
     for name in files:
         if name.endswith(".md"):
@@ -806,6 +808,7 @@ def _pi_extensions(
     """Extensions in root/rel as collectAutoExtensionEntries finds them: the directory's
     own entry points, else its .ts and .js files and each subdirectory's entry points.
     With `everything` (the directory of a manifest glob), every .ts and .js file below."""
+    walk.spend()  # a tree of nothing but directories must still run out of budget
     if not everything and _pi_entry_points(walk, root, rel):
         return
     dirs, files = _pi_children(walk, root, rel, "extension", bound=bound)
