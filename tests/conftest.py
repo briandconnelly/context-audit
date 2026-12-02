@@ -27,3 +27,14 @@ def _bounded_ancestors(request, monkeypatch):
         return [d for d in real(project) if d == tmp or tmp in d.parents]
 
     monkeypatch.setattr(inventory, "_chain", bounded)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_fetch(monkeypatch):
+    """Point `vet --url` at a closed loopback port, so no test can reach GitHub by
+    forgetting to substitute the stand-in. A test that wants the stand-in passes
+    `endpoints` or patches these again."""
+    from context_audit import acquire
+
+    monkeypatch.setattr(acquire, "GITHUB_API", "http://127.0.0.1:1")
+    monkeypatch.setattr(acquire, "GITHUB_ARCHIVE", "http://127.0.0.1:1")
