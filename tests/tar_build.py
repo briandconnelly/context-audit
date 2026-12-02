@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import tarfile
 from collections.abc import Iterable
@@ -61,3 +62,30 @@ def github_archive(files: dict[str, bytes], wrapper: str = "o-r-0123abc") -> byt
             member.size = len(body)
             archive.addfile(member, io.BytesIO(body))
     return buffer.getvalue()
+
+
+def padded(data: bytes) -> bytes:
+    """Pad a payload to the next 512-byte block."""
+    return data + b"\0" * (-len(data) % 512)
+
+
+def entry(name: bytes | str, body: bytes = b"", typeflag: bytes = b"0", **fields: bytes) -> bytes:
+    """Write a header and its padded payload."""
+    return header(name, len(body), typeflag, **fields) + padded(body)
+
+
+def extension(typeflag: bytes, *records: tuple[bytes, bytes]) -> bytes:
+    """Write a pax extension record (`x` or `g`) holding the given key-value pairs."""
+    data = b""
+    for key, value in records:
+        line = b" " + key + b"=" + value + b"\n"
+        size = len(line) + 1
+        while len(line) + len(str(size)) != size:
+            size = len(line) + len(str(size))
+        data += str(size).encode("ascii") + line
+    return header(b"pax", len(data), typeflag) + padded(data)
+
+
+def gzip_tar(*blocks: bytes) -> bytes:
+    """Gzip a tar of the given blocks, with its terminator."""
+    return gzip.compress(tar_bytes(blocks))
