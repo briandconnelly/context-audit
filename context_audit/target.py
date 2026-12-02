@@ -8,6 +8,7 @@ process can validate a target without loading network code; the fetch worker cal
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -67,7 +68,7 @@ def _parse_subpath(subpath: str) -> PurePosixPath:
     if (
         len(subpath.encode("utf-8", "surrogatepass")) > _MAX_SUBPATH_BYTES
         or "\\" in subpath
-        or any(_is_control(c) for c in subpath)
+        or any(unicodedata.category(c) == "Cc" for c in subpath)
         or any(p in ("", ".", "..") for p in parts)
     ):
         raise TargetError("bad-subpath")
@@ -89,7 +90,7 @@ def parse_target(url: str, ref: str | None, subpath: str | None) -> Target:
     ):
         raise TargetError("bad-url")
     host, sep, path = url[len(_SCHEME) :].partition("/")
-    if ":" in host or not sep:
+    if ":" in host or not sep or not host:
         raise TargetError("bad-url")
     if host.lower() != _HOST:
         raise TargetError("host-not-allowed")

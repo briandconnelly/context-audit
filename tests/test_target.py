@@ -187,3 +187,38 @@ def test_module_imports_no_network_code():
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]"
+
+
+@pytest.mark.parametrize("c", ["\x80", "\x85", "\x9f", "\x00", "\x1f", "\x7f"])
+def test_subpath_rejects_every_control_character(c):
+    with pytest.raises(TargetError) as e:
+        parse_target("https://github.com/o/r", None, f"skills/a{c}b")
+    assert e.value.reason == "bad-subpath"
+
+
+def test_empty_host_is_bad_url():
+    with pytest.raises(TargetError) as e:
+        parse_target("https:///o/r", None, None)
+    assert e.value.reason == "bad-url"
+
+
+def test_scheme_is_case_insensitive():
+    assert parse_target("HTTPS://github.com/o/r", None, None) == Target("o", "r", None, None)
+
+
+@pytest.mark.parametrize(
+    ("url", "repo"),
+    [
+        ("https://github.com/o/r.git/", "r"),  # one slash, then one .git, removed
+        ("https://github.com/o/r.git.git", "r.git"),  # .git removed once only
+    ],
+)
+def test_suffixes_removed_once(url, repo):
+    assert parse_target(url, None, None).repo == repo
+
+
+@pytest.mark.parametrize("url", ["https://github.com/o/r//", "https://github.com/o/r/.git"])
+def test_suffixes_not_removed_twice(url):
+    with pytest.raises(TargetError) as e:
+        parse_target(url, None, None)
+    assert e.value.reason == "bad-url"

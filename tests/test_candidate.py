@@ -2,7 +2,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import time
+import types
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -430,16 +432,52 @@ def test_byte_budget_counts_manifests_and_item_bodies(tmp_path):
 
 def test_deadline_in_the_past_skips_as_budget(tmp_path):
     put(tmp_path, "SKILL.md", SKILL)
-    b = RunBudget(deadline=time.monotonic() - 1)
-    with Root(tmp_path, b) as r:
-        for call in (
-            lambda: r.read(PurePosixPath("SKILL.md")),
-            lambda: r.listdir(PurePosixPath(".")),
-        ):
-            with pytest.raises(Skip) as s:
-                call()
-            assert s.value.reason == "budget"
-    assert b.spent
+    for call in (
+        lambda r: r.read(PurePosixPath("SKILL.md")),
+        lambda r: r.listdir(PurePosixPath(".")),
+    ):
+        b = RunBudget(deadline=time.monotonic() - 1)  # each call its own, unspent budget
+        with Root(tmp_path, b) as r, pytest.raises(Skip) as s:
+            call(r)
+        assert s.value.reason == "budget"
+        assert b.spent
+
+
+class Clock:
+    """A fake time.monotonic: 0.0 for the first `ok` calls, then far past any deadline."""
+
+    def __init__(self, ok: int | None) -> None:
+        self.ok, self.calls = ok, 0
+
+    def __call__(self) -> float:
+        self.calls += 1
+        return 0.0 if self.ok is None or self.calls <= self.ok else 1e9
+
+
+def _deadline_cases(monkeypatch, tmp_path, call):
+    """Run call with the deadline crossing after each clock check in turn."""
+    probe = Clock(None)
+    monkeypatch.setattr(candidate.time, "monotonic", probe)
+    with Root(tmp_path, RunBudget(deadline=1.0)) as r:
+        call(r)
+    assert probe.calls >= 3  # on entry, while working, and before returning
+    for ok in range(probe.calls):
+        b = RunBudget(deadline=1.0)
+        monkeypatch.setattr(candidate.time, "monotonic", Clock(ok))
+        with Root(tmp_path, b) as r, pytest.raises(Skip) as s:
+            call(r)
+        assert s.value.reason == "budget" and b.spent, ok
+
+
+def test_deadline_checked_between_chunks_and_before_returning_a_read(tmp_path, monkeypatch):
+    put(tmp_path, "big.md", "x" * 200_000)  # several 64 KiB chunks
+    _deadline_cases(monkeypatch, tmp_path, lambda r: r.read(PurePosixPath("big.md")))
+
+
+def test_deadline_checked_between_entries_and_before_returning_a_listing(tmp_path, monkeypatch):
+    for n in range(3):
+        put(tmp_path, f"d/f{n}")
+    _deadline_cases(monkeypatch, tmp_path, lambda r: r.listdir(PurePosixPath("d")))
 
 
 def test_read_skips(tmp_path):
@@ -508,3 +546,144 @@ def test_source_ids_are_16_hex_and_distinct_per_candidate(tmp_path):
     ).hexdigest()[:16]
     assert item.source_id == "src-" + expected
     assert isinstance(item, Item)
+
+
+def test_oversized_hooks_are_malformed_without_parsing(tmp_path, monkeypatch):
+    many = [{"type": "prompt", "prompt": "p"}] * 2_000
+    doc = json.dumps({"hooks": {"E" * 1_000: [{"hooks": many}]}})
+    root = plugin(tmp_path)
+    put(root, "hooks/hooks.json", doc)
+    called = []
+    monkeypatch.setattr(candidate, "_hook_entries", lambda d: called.append(d) or ([], False))
+    e = enum(root)
+    assert e.skipped == {"malformed": 1} and e.items == () and not called
+
+
+@pytest.mark.parametrize("later", ["oversized", "malformed", "no-prompts"])
+def test_hook_file_changed_after_enumeration_is_skip_malformed(tmp_path, later):
+    root = plugin(tmp_path)
+    put(root, "hooks/hooks.json", hooks({"type": "prompt", "prompt": "p"}))
+    (item,) = enum(root).items
+    many = [{"type": "prompt", "prompt": "p"}] * 2_000
+    text = {
+        "oversized": json.dumps({"hooks": {"E" * 1_000: [{"hooks": many}]}}),
+        "malformed": "[1]",
+        "no-prompts": hooks({"type": "command", "command": "c"}),
+    }[later]
+    put(root, "hooks/hooks.json", text)
+    with Root(root, budget()) as r, pytest.raises(Skip) as s:
+        read_item(r, item)
+    assert s.value.reason == "malformed"
+
+
+def test_unlistable_marker_dir_cannot_hide_a_second_manifest(tmp_path, monkeypatch):
+    root = plugin(tmp_path)
+    put(root, ".codex-plugin/plugin.json", "{}")
+    monkeypatch.setattr(inventory, "MAX_DIR_ENTRIES", 2)
+    for n in range(3):
+        put(root, f".codex-plugin/pad{n}")
+    with pytest.raises(CandidateError) as e:
+        enum(root)
+    assert e.value.reason == "ambiguous-layout"
+
+
+@pytest.mark.parametrize("how", ["link", "special", "unreadable"])
+def test_marker_that_cannot_be_examined_rejects_the_layout(tmp_path, how):
+    root = plugin(tmp_path / "c")
+    other = put(tmp_path, "other.json", "{}")
+    if how == "link":
+        (root / ".codex-plugin").mkdir()
+        (root / ".codex-plugin/plugin.json").symlink_to(other)
+    elif how == "special":
+        os.mkfifo(root / "SKILL.md")
+    else:
+        put(root, ".codex-plugin/plugin.json", "{}")
+        (root / ".codex-plugin").chmod(0)
+    try:
+        with pytest.raises(CandidateError) as e:
+            enum(root)
+    finally:
+        if how == "unreadable":
+            (root / ".codex-plugin").chmod(0o755)
+    assert e.value.reason == "no-layout"
+
+
+def test_file_grown_since_fstat_is_budget_not_complete(tmp_path, monkeypatch):
+    put(tmp_path, "SKILL.md", "x" * 20)
+    real = os.fstat
+
+    def shrunk(fd):
+        info = real(fd)
+        return types.SimpleNamespace(st_mode=info.st_mode, st_size=10)
+
+    monkeypatch.setattr(candidate.os, "fstat", shrunk)
+    b = budget(bytes=10)
+    with Root(tmp_path, b) as r, pytest.raises(Skip) as s:
+        r.read(PurePosixPath("SKILL.md"))
+    assert s.value.reason == "budget" and b.spent
+
+
+def test_entries_vanished_after_listing_count_unreadable(tmp_path, monkeypatch):
+    put(tmp_path, "SKILL.md", SKILL)
+    put(tmp_path, "gone/a.md")
+    put(tmp_path, ".mcp.json", "{}")
+    real = Root.listdir
+
+    def racing(self, rel):
+        listing = real(self, rel)
+        if rel == PurePosixPath("."):
+            shutil.rmtree(tmp_path / "gone")
+            (tmp_path / ".mcp.json").unlink()
+        return listing
+
+    monkeypatch.setattr(Root, "listdir", racing)
+    e = enum(tmp_path)
+    assert e.skipped == {"unreadable": 2}
+    assert set(rels(e)) == {"SKILL.md"}
+
+
+def test_bad_subpath_leaks_no_descriptor(tmp_path):
+    put(tmp_path, "SKILL.md", SKILL)
+    before = len(os.listdir("/dev/fd"))
+    for _ in range(20):
+        with pytest.raises(CandidateError):
+            Root(tmp_path, budget(), PurePosixPath("../x"))
+    assert len(os.listdir("/dev/fd")) == before
+
+
+def test_root_replaced_while_open_still_reads_the_original(tmp_path):
+    put(tmp_path, "c/SKILL.md", "original\n")
+    with Root(tmp_path / "c", budget()) as r:
+        (tmp_path / "c").rename(tmp_path / "moved")
+        put(tmp_path, "c/SKILL.md", "impostor\n")
+        assert r.read(PurePosixPath("SKILL.md")) == b"original\n"
+        assert r.listdir(PurePosixPath(".")) == [("SKILL.md", "file")]
+        assert (tmp_path / "c/SKILL.md").read_text() == "impostor\n"
+
+
+def test_read_never_asks_for_more_than_the_bytes_left(tmp_path, monkeypatch):
+    put(tmp_path, "SKILL.md", "y" * 200_000)
+    b = budget(bytes=150_000)
+    asked = []
+    real = os.read
+
+    def metered(fd, n):
+        asked.append(n)
+        assert n <= b.bytes
+        return real(fd, n)
+
+    monkeypatch.setattr(candidate.os, "read", metered)
+    with Root(tmp_path, b) as r, pytest.raises(Skip):
+        r.read(PurePosixPath("SKILL.md"))
+    assert len(asked) >= 3 and b.bytes == 0
+
+
+def test_depth_boundary(tmp_path):
+    put(tmp_path, "SKILL.md", SKILL)
+    twelve = "/".join(f"d{n}" for n in range(1, 13))
+    put(tmp_path, f"{twelve}/ok.md")
+    assert set(rels(enum(tmp_path))) == {"SKILL.md", f"{twelve}/ok.md"}
+    put(tmp_path, f"{twelve}/d13/no.md")
+    e = enum(tmp_path)
+    assert set(rels(e)) == {"SKILL.md", f"{twelve}/ok.md"}
+    assert e.skipped == {"too-deep": 1}

@@ -22,6 +22,7 @@ from context_audit.inventory import DEFAULT_MAX_BYTES, _hook_entries, _json, fie
 from context_audit.text import Field
 
 MAX_DEPTH = 12  # directory levels below the candidate root; deeper is "too-deep"
+MAX_HOOK_LOCATOR_CHARS = 1_000_000  # event-key characters x hooks, before hooks are parsed
 _MARKERS = {
     "skill": PurePosixPath("SKILL.md"),
     "claude-plugin": PurePosixPath(".claude-plugin/plugin.json"),
@@ -112,19 +113,23 @@ class Root:
         self.budget = budget
         self.name = path.name
         try:
+            parts = () if subpath is None else _parts(subpath)
+        except ValueError:
+            raise CandidateError("not-a-directory") from None
+        try:
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError:
             raise CandidateError("not-a-directory") from None
-        if subpath is not None:
+        if parts:
             try:
-                for part in _parts(subpath):
+                for part in parts:
                     try:
                         nxt = _open_at(part, os.O_RDONLY | os.O_DIRECTORY, fd)
                     finally:
                         os.close(fd)
                     fd = nxt
                     self.name = part
-            except (Skip, OSError, ValueError):
+            except (Skip, OSError):
                 raise CandidateError("not-a-directory") from None
         self._fd = fd
 
@@ -140,7 +145,13 @@ class Root:
             self._fd = -1
 
     def _check(self) -> None:
-        if self.budget.spent or time.monotonic() > self.budget.deadline:
+        if self.budget.spent:
+            self._spend()
+        self._tick()
+
+    def _tick(self) -> None:
+        """Spend the budget once the deadline has passed."""
+        if time.monotonic() > self.budget.deadline:
             self._spend()
 
     def _spend(self) -> None:
@@ -175,24 +186,53 @@ class Root:
             want = max_bytes + 1
             ask = min(want, self.budget.bytes)
             chunks, got = [], 0
-            try:
-                while got < ask:
+            while got < ask:
+                try:
                     chunk = os.read(fd, min(ask - got, 1 << 16))
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    got += len(chunk)
-            except OSError:
-                raise Skip("unreadable") from None
-            finally:
-                self.budget.bytes -= got
+                except OSError:
+                    raise Skip("unreadable") from None
+                if not chunk:
+                    break
+                self.budget.bytes -= len(chunk)
+                chunks.append(chunk)
+                got += len(chunk)
+                self._tick()
         finally:
             os.close(fd)
         if got > max_bytes:
             raise Skip("too-large")
-        if ask < want and got == ask and info.st_size > got:
+        if ask < want and got == ask:
+            # Capped by the budget and filled: the file may hold more (it may have grown
+            # since fstat), and reading on would ask for more than is left.
             self._spend()
+        self._tick()
         return b"".join(chunks)
+
+    def probe(self, rel: PurePosixPath) -> bool:
+        """Whether rel is a regular file, without following any link. False when it does
+        not exist or is a directory; FileNotFoundError never escapes. Skip when it is a
+        link, special or cannot be examined."""
+        self._check()
+        parts = _parts(rel)
+        try:
+            parent = self._dir(parts[:-1])
+        except FileNotFoundError:
+            return False
+        try:
+            info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise Skip("unreadable") from None
+        finally:
+            os.close(parent)
+        if stat.S_ISLNK(info.st_mode):
+            raise Skip("link")
+        if stat.S_ISDIR(info.st_mode):
+            return False
+        if not stat.S_ISREG(info.st_mode):
+            raise Skip("special")
+        return True
 
     def listdir(self, rel: PurePosixPath) -> list[tuple[str, str]]:
         self._check()
@@ -201,6 +241,7 @@ class Root:
         try:
             with os.scandir(fd) as it:
                 for entry in it:
+                    self._tick()
                     if self.budget.entries <= 0:
                         self._spend()
                     self.budget.entries -= 1
@@ -219,6 +260,7 @@ class Root:
             raise Skip("unreadable") from None
         finally:
             os.close(fd)
+        self._tick()
         return sorted(found)
 
 
@@ -239,10 +281,14 @@ class _Walker:
         sid = _source_id(self.candidate_id, kind, rel)
         self.items.append(Item(sid, kind, role, name, rel))
 
-    def listdir(self, rel: PurePosixPath) -> list[tuple[str, str]] | None:
+    # `seen`: the path was in a listing already, or is the manifest that set the layout,
+    # so its absence now is a change under the walk, counted "unreadable".
+    def listdir(self, rel: PurePosixPath, seen: bool = True) -> list[tuple[str, str]] | None:
         try:
             return self.root.listdir(rel)
         except FileNotFoundError:
+            if seen:
+                self.skipped["unreadable"] += 1
             return None
         except Skip as e:
             if e.reason == "budget":
@@ -250,10 +296,12 @@ class _Walker:
             self.skipped[e.reason] += 1
             return None
 
-    def read(self, rel: PurePosixPath) -> bytes | None:
+    def read(self, rel: PurePosixPath, seen: bool = True) -> bytes | None:
         try:
             return self.root.read(rel)
         except FileNotFoundError:
+            if seen:
+                self.skipped["unreadable"] += 1
             return None
         except Skip as e:
             if e.reason == "budget":
@@ -345,10 +393,13 @@ class _Walker:
     def hooks(self, top: dict[str, str]) -> None:
         if "hooks" not in top:
             return
-        data = self.read(_HOOKS)
+        data = self.read(_HOOKS, seen=False)
         if data is None:
             return
         doc = _json(data)
+        if not _hooks_bounded(doc):
+            self.skipped["malformed"] += 1
+            return
         prompts, commands = _hook_entries(doc)
         if prompts is None:
             self.skipped["malformed"] += 1
@@ -364,23 +415,45 @@ class _Walker:
             self.item("hook_prompt", "entry", "hooks", _HOOKS)
 
 
-def _layout(root: Root, top: dict[str, str]) -> tuple[str, bool]:
+def _hooks_bounded(doc: object) -> bool:
+    """Whether the locators `_hook_entries` would build for doc stay under
+    MAX_HOOK_LOCATOR_CHARS: each prompt's locator holds its whole event key."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
+        return True  # _hook_entries rejects it without building a locator
+    total = 0
+    for event, groups in doc["hooks"].items():
+        if not isinstance(groups, list):
+            continue
+        count = sum(
+            len(g["hooks"])
+            for g in groups
+            if isinstance(g, dict) and isinstance(g.get("hooks"), list)
+        )
+        total += len(str(event)) * count
+        if total > MAX_HOOK_LOCATOR_CHARS:
+            return False
+    return True
+
+
+def _marker(root: Root, rel: PurePosixPath) -> bool:
+    try:
+        return root.probe(rel)
+    except (Skip, OSError):
+        # The walker cannot tell whether this marker is present, so not which layout
+        # this is.
+        raise CandidateError("no-layout") from None
+
+
+def _layout(root: Root) -> tuple[str, bool]:
     """The layout and whether a marketplace marker is present; CandidateError if none or
-    more than one layout is marked."""
-    files: set[PurePosixPath] = {PurePosixPath(n) for n, t in top.items() if t == "file"}
-    for folder in (".claude-plugin", ".codex-plugin"):
-        if top.get(folder) == "dir":
-            try:
-                listing = root.listdir(PurePosixPath(folder))
-            except (Skip, OSError):
-                continue
-            files |= {PurePosixPath(folder, n) for n, t in listing if t == "file"}
-    found = [layout for layout, marker in _MARKERS.items() if marker in files]
+    more than one layout is marked, or a marker cannot be examined."""
+    found = [layout for layout, marker in _MARKERS.items() if _marker(root, marker)]
+    marketplace = _marker(root, _MARKETPLACE)
     if not found:
         raise CandidateError("no-layout")
     if len(found) > 1:
         raise CandidateError("ambiguous-layout")
-    return found[0], _MARKETPLACE in files
+    return found[0], marketplace
 
 
 def enumerate_candidate(root: Root, candidate_id: str) -> Enumeration:
@@ -389,7 +462,7 @@ def enumerate_candidate(root: Root, candidate_id: str) -> Enumeration:
     except (Skip, OSError):
         raise CandidateError("no-layout") from None
     top = dict(listing)
-    layout, marketplace = _layout(root, top)
+    layout, marketplace = _layout(root)
     walk = _Walker(root, candidate_id)
     if marketplace:
         walk.skipped["unsupported-declaration"] += 1
@@ -434,6 +507,12 @@ def item_fields(item: Item, data: bytes) -> list[Field]:
     if item.role == "supporting" or item.kind == "instruction_file":
         text = data.decode("utf-8", errors="replace")
         return [Field(item.source_id, "skill", "body", text, 0)] if text else []
+    if item.kind == "hook_prompt":
+        # Enumerated for its prompts; if it now has none, or is too big to parse
+        # safely, it was not assessed.
+        doc = _json(data)
+        if not _hooks_bounded(doc) or not _hook_entries(doc)[0]:
+            raise Skip("malformed")
     return fields_from_bytes(item.source_id, item.kind, data)
 
 
