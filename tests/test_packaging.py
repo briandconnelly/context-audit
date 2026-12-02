@@ -9,6 +9,8 @@ import re
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from context_audit import __version__
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -283,14 +285,30 @@ def test_vet_skill_frontmatter_has_name_and_description():
         assert how not in front["description"].lower()
 
 
-def test_vet_skill_commands_parse_once_filled():
+def _fill(words: list[str], values: dict[str, str]) -> list[str]:
+    """Each placeholder replaced, whole or after an attached `--option=`."""
+    out = []
+    for w in words:
+        option, eq, value = w.rpartition("=")
+        out.append(option + eq + values[value] if eq and value in values else values.get(w, w))
+    return out
+
+
+@pytest.mark.parametrize(
+    "values",
+    [VET_PLACEHOLDERS, {**VET_PLACEHOLDERS, "SUBPATH": "-extras"}],
+    ids=["plain", "leading-hyphen"],
+)
+def test_vet_skill_commands_parse_once_filled(values):
     from context_audit import cli
 
     commands = vet_commands()
     assert len(commands) == 6
     for words in commands:
-        filled = [VET_PLACEHOLDERS.get(w, w) for w in words]
+        filled = _fill(words, values)
         args = cli._vet_parser().parse_args(filled)
+        if "--url" in words and "--ref=REF" in words:
+            assert (args.ref, args.subpath) == (values["REF"], values["SUBPATH"])
         assert args.json and args.forget is None
         cli._vet_args(args)  # raises on a combination cmd_vet would refuse
         for flag in ("--codex", "--pi", "--claude-dir"):
@@ -302,7 +320,7 @@ def test_vet_skill_shows_each_form_for_both_command_names():
     for cmd in (VET_CLAUDE, "context-audit vet"):
         assert lines.count(f"{cmd} --json -- 'DIR'") == 1
         assert lines.count(f"{cmd} --json --url 'URL'") == 1
-        assert lines.count(f"{cmd} --json --url 'URL' --ref 'REF' --subpath 'SUBPATH'") == 1
+        assert lines.count(f"{cmd} --json --url 'URL' --ref='REF' --subpath='SUBPATH'") == 1
 
 
 def test_vet_skill_directory_form_ends_options_before_the_directory():
@@ -315,6 +333,8 @@ def test_vet_skill_states_the_quoting_rule():
     assert "one shell word in single quotes" in text
     assert "`'\\''`" in text
     assert "argument list without a shell" in text
+    assert "`--subpath=VALUE`" in text
+    assert "`./it's-mine` is passed as `'./it'\\''s-mine'`" in text
 
 
 def test_vet_skill_names_exactly_the_report_keys():
@@ -322,7 +342,9 @@ def test_vet_skill_names_exactly_the_report_keys():
 
     keys = vet_report(mode="directory", candidate_id=None, selftest=[], run=None).keys()
     assert len(keys) == 13
-    (line,) = [line for line in prose(skill_parts(vet_text())[1]) if "exactly the keys" in line]
+    (line,) = [
+        line for line in prose(skill_parts(vet_text())[1]) if "exactly the thirteen keys" in line
+    ]
     assert set(re.findall(r"`([a-z_]+)`", line)) == set(keys)
 
 
@@ -381,3 +403,44 @@ def test_vet_skill_links_no_dev_only_path():
     dev_only = ("evaluation/", "tests/", "probe/", "docs/research/", "runs/", "scripts/")
     for target in re.findall(r"\]\(([^)#\s]+)", vet_text()):
         assert not target.startswith(dev_only), target
+
+
+def test_vet_skill_checks_the_report_before_the_exit_status():
+    lines = prose(skill_parts(vet_text())[1])
+    valid = next(n for n, line in enumerate(lines) if "exactly the thirteen keys" in line)
+    acting = next(n for n, line in enumerate(lines) if "Only with a valid report" in line)
+    assert valid < acting
+    assert "First decide whether" in lines[valid]
+    assert all(
+        n < acting for n, line in enumerate(lines) if re.search(r"Exit status (2|5|127)\b", line)
+    )
+    assert "whatever the exit status, the vetting did not run" in vet_prose()
+
+
+def test_vet_skill_follows_the_entry_point_status_rule():
+    text = vet_prose()
+    assert "say that no entry point of the candidate was assessed" in text
+    assert "If the report lists any findings, still present them" in text
+    assert "at least one finding is `high`, even when `status` is not `scanned`" in text
+    assert "no entry point of the candidate was assessed and nothing `high` was found" in text
+    assert "an expected outcome: nothing was assessed" in text
+
+
+def test_vet_skill_says_what_a_finding_holds_and_never_holds():
+    text = vet_prose()
+    for key in ("finding_id", "severity", "source", "kind", "role", "surface", "features"):
+        assert f"`{key}`" in text
+    assert "never contains the flagged text itself" in text
+    assert "`coverage.other_files`" in text
+
+
+def test_vet_skill_review_wording():
+    text = vet_prose()
+    assert "one new run" in text and "Run exactly one command" not in text
+    assert "any command you are about to run or hand over still contains `${`" in text
+    assert "neither run nor give that command" in text
+    assert "the owner gave a directory, say that it is not a skill or plugin directory" in text
+    assert "whose contents may be relayed" in text and "safe to relay" not in text
+    assert "detects only some directives" in text and "catches only" not in text
+    assert "every non-zero count other than `scanned`" in text
+    assert "normal outcome" not in text
