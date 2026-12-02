@@ -22,7 +22,7 @@ import stat  # noqa: E402
 from pathlib import PurePosixPath  # noqa: E402
 from typing import NoReturn  # noqa: E402
 
-from context_audit import __version__, decider, stages, state, vet  # noqa: E402
+from context_audit import __version__, acquire, decider, stages, state, vet  # noqa: E402
 from context_audit.candidate import CandidateError, Item, Root, Skip, read_item  # noqa: E402
 from context_audit.ingest import from_hook_event, source_id_for  # noqa: E402
 from context_audit.inventory import (  # noqa: E402
@@ -843,19 +843,8 @@ def _vet_directory(state_root: Path, abspath: str) -> dict:
     stages.expire(state_root)
     results = [*run_selftest(state_root), vet_selftest(state_root)]
     candidate_id, generation = stages.register_directory(state_root, abspath)
-    run, layout_error = None, None
-    try:
-        with Root(Path(abspath), new_budget()) as root:
-            run = run_vet(root, candidate_id=candidate_id, state_root=state_root)
-    except CandidateError as e:
-        layout_error = e.reason
-    records = []
-    if run is not None:
-        for f, item in run.findings:
-            result, digest = run.results[item.rel], run.file_digests[item.rel]
-            records.append(
-                vet.finding_record(f, item, result, candidate_id=candidate_id, file_digest=digest)
-            )
+    run, layout_error = _vet_run(state_root, Path(abspath), None, candidate_id)
+    records = _finding_records(run, candidate_id)
     kept = stages.write_findings(state_root, candidate_id, generation, records)
     rep = vet.vet_report(
         mode="directory",
@@ -863,6 +852,66 @@ def _vet_directory(state_root: Path, abspath: str) -> dict:
         selftest=results,
         run=run,
         layout_error=layout_error,
+    )
+    if not kept and rep["findings"]:
+        rep["messages"].append(VET_EVIDENCE_NOT_KEPT)
+    return rep
+
+
+def _vet_run(
+    state_root: Path, root_path: Path, subpath: PurePosixPath | None, candidate_id: str
+) -> tuple[vet.VetRun | None, str | None]:
+    """Scan one candidate; a rejected layout gives no run and its reason."""
+    try:
+        with Root(root_path, new_budget(), subpath) as root:
+            return run_vet(root, candidate_id=candidate_id, state_root=state_root), None
+    except CandidateError as e:
+        return None, e.reason
+
+
+def _finding_records(run: vet.VetRun | None, candidate_id: str) -> list[dict]:
+    records = []
+    if run is not None:
+        for f, item in run.findings:
+            result, digest = run.results[item.rel], run.file_digests[item.rel]
+            records.append(
+                vet.finding_record(f, item, result, candidate_id=candidate_id, file_digest=digest)
+            )
+    return records
+
+
+def _vet_url(state_root: Path, results: list[SelfTest], got: acquire.Acquired) -> dict:
+    fetch, located = got.status, None
+    if fetch == "ok" and got.candidate_id is not None:
+        try:
+            located = stages.locate(state_root, got.candidate_id)
+        except stages.StageError:  # forgotten or expired since it was published
+            fetch = "staging-failed"
+    if located is None or got.candidate_id is None:
+        if fetch == "ok":
+            fetch = "staging-failed"
+        return vet.vet_report(
+            mode="url",
+            candidate_id=None,
+            selftest=results,
+            run=None,
+            fetch=fetch,
+            commit=got.commit,
+        )
+    candidate_id = got.candidate_id
+    tree, subpath, meta = located
+    run, layout_error = _vet_run(state_root, tree, subpath, candidate_id)
+    records = _finding_records(run, candidate_id)
+    kept = stages.write_findings(state_root, candidate_id, meta["generation"], records)
+    rep = vet.vet_report(
+        mode="url",
+        candidate_id=candidate_id,
+        selftest=results,
+        run=run,
+        layout_error=layout_error,
+        fetch="ok",
+        commit=meta["commit"],
+        archive_skipped=meta["skipped"],
     )
     if not kept and rep["findings"]:
         rep["messages"].append(VET_EVIDENCE_NOT_KEPT)
@@ -878,16 +927,20 @@ def cmd_vet(args: argparse.Namespace) -> int:
     except TargetError:
         print(VET_BAD_TARGET, file=sys.stderr)
         return EXIT_USAGE
-    if target is not None:
-        return _vet_usage()  # vetting by URL is not available yet
     try:
         state_root = _open_state().absolute()
         if args.forget is not None:
             forgotten = stages.forget(state_root, args.forget)
             print(VET_FORGOTTEN if forgotten else VET_NOT_FORGOTTEN)
             return EXIT_OK
-        assert abspath is not None
-        rep = _vet_directory(state_root, abspath)
+        if target is not None:
+            stages.expire(state_root)
+            results = [*run_selftest(state_root), vet_selftest(state_root)]
+            # The one call of `acquire`. It never passes endpoints: only GitHub is reached.
+            rep = _vet_url(state_root, results, acquire.acquire(target, state_root))
+        else:
+            assert abspath is not None
+            rep = _vet_directory(state_root, abspath)
     except (state.StateError, stages.StageError, OSError):
         print(VET_STATE_UNUSABLE, file=sys.stderr)
         return EXIT_STATE
