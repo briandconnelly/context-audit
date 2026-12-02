@@ -151,6 +151,32 @@ def test_publish_existing_stage_is_kept_and_temp_removed(root, monkeypatch):
     assert stages.find_record(root, "f") == records[0]
 
 
+@pytest.mark.parametrize("metadata", ["invalid", "missing", "directory"])
+def test_publish_replaces_stage_with_unusable_metadata(root, metadata):
+    candidate_id, generation = _publish(root)
+    tree, _, original = stages.locate(root, candidate_id)
+    meta_path = tree.parent / "meta.json"
+    if metadata == "missing":
+        meta_path.unlink()
+    elif metadata == "invalid":
+        meta_path.write_text("{", encoding="utf-8")
+    else:
+        directory_meta = {**original, "mode": "directory", "root": str(root), "commit": None}
+        meta_path.write_text(json.dumps(directory_meta), encoding="utf-8")
+
+    temp = stages.temp_tree(root)
+    (temp / "replacement").write_text("new content", encoding="utf-8")
+    replacement = stages.publish(root, candidate_id, temp, commit=COMMIT, subpath="", skipped={})
+
+    assert replacement != generation
+    located, subpath, meta = stages.locate(root, candidate_id)
+    assert located == tree and subpath is None
+    assert meta["mode"] == "url" and meta["generation"] == replacement
+    assert (located / "replacement").read_text(encoding="utf-8") == "new content"
+    assert not (located / "file").exists()
+    assert not temp.parent.exists()
+
+
 @pytest.mark.parametrize("failed_rename", ["publish", "retire"])
 def test_publish_failure_keeps_earlier_stage(root, monkeypatch, failed_rename):
     now = time.time()

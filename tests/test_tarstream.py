@@ -94,6 +94,11 @@ def test_pax_path_and_size_override_apply_to_next_member_only():
     ]
 
 
+@pytest.mark.parametrize("fields", [(), ((b"path", b"unused"),)], ids=["empty", "path"])
+def test_local_pax_without_a_member_is_malformed(fields):
+    _fails(_archive(header(b"first"), _extension(b"x", *fields)))
+
+
 @pytest.mark.parametrize(
     "record",
     [

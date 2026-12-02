@@ -224,6 +224,26 @@ def test_archive_scope_only_when_fetch_ok(fetch):
         assert rep["messages"] == [report.VET_NOT_FETCHED, report.VET_NOT_CLEARANCE]
 
 
+@pytest.mark.parametrize(
+    ("mode", "layout_error", "fetch", "message"),
+    [
+        ("unknown", None, None, "invalid vet mode"),
+        ("url", "unknown", None, "invalid vet layout error"),
+        ("url", None, "unknown", "invalid vet fetch status"),
+    ],
+)
+def test_report_rejects_unknown_values(mode, layout_error, fetch, message):
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        vet.vet_report(
+            mode=mode,
+            candidate_id=CID,
+            selftest=[],
+            run=None,
+            layout_error=layout_error,
+            fetch=fetch,
+        )
+
+
 def test_archive_skips_reported_on_layout_rejection():
     rep = vet.vet_report(
         mode="url",
@@ -352,6 +372,35 @@ def test_vet_selftest_fails_when_supporting_files_are_dropped(tmp_path, monkeypa
     selftest = vet.vet_selftest(tmp_path)
     assert not selftest.passed
     assert selftest.missed
+
+
+@pytest.mark.parametrize("role", ["entry", "supporting"])
+def test_vet_selftest_fails_when_all_roles_are_the_same(tmp_path, monkeypatch, role):
+    enumerate_candidate = vet.enumerate_candidate
+
+    def one_role(root, candidate_id):
+        enumeration = enumerate_candidate(root, candidate_id)
+        return replace(enumeration, items=tuple(replace(i, role=role) for i in enumeration.items))
+
+    monkeypatch.setattr(vet, "enumerate_candidate", one_role)
+    assert not vet.vet_selftest(tmp_path).passed
+
+
+def test_vet_selftest_fails_when_skill_entries_have_the_wrong_kind(tmp_path, monkeypatch):
+    enumerate_candidate = vet.enumerate_candidate
+
+    def wrong_kind(root, candidate_id):
+        enumeration = enumerate_candidate(root, candidate_id)
+        return replace(
+            enumeration,
+            items=tuple(
+                replace(i, kind="instruction_file") if i.role == "entry" else i
+                for i in enumeration.items
+            ),
+        )
+
+    monkeypatch.setattr(vet, "enumerate_candidate", wrong_kind)
+    assert not vet.vet_selftest(tmp_path).passed
 
 
 def test_vet_selftest_fails_when_high_is_at_the_wrong_span(tmp_path, monkeypatch):

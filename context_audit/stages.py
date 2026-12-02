@@ -366,7 +366,11 @@ def publish(
                     with _directory(store, candidate_id) as stage:
                         tree = _info(stage, "tree")
                         if tree is not None:
-                            return _refresh_url(store, stage, candidate_id, parent.name, now, trash)
+                            generation = _refresh_url(
+                                store, stage, candidate_id, parent.name, now, trash
+                            )
+                            if generation is not None:
+                                return generation
                 with _directory(store, parent.name) as stage:
                     if not _is_directory(_info(stage, "tree")):
                         raise StageError("candidate temp tree is unavailable")
@@ -391,9 +395,11 @@ def publish(
 
 def _refresh_url(
     store: int, stage: int, candidate_id: str, temp: str, now: float, trash: list[str]
-) -> str:
+) -> str | None:
     meta = _meta(stage)
-    if not meta or meta["mode"] != "url" or not _is_directory(_info(stage, "tree")):
+    if meta is None or meta["mode"] != "url":
+        return None
+    if not _is_directory(_info(stage, "tree")):
         raise StageError("existing URL stage is unusable")
     targets = _expiry_targets(store, now, keep=candidate_id, temp=temp)
     with _retire(store, [*targets, temp], trash):

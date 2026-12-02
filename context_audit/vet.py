@@ -137,13 +137,23 @@ def vet_selftest(state_root: Path) -> SelfTest:
             with Root(path, new_budget()) as root:
                 run = run_vet(root, candidate_id="c-0000000000000000", state_root=state_root)
 
+        items_by_rel = {item.rel: item for item in run.enumeration.items}
         by_rel: dict[PurePosixPath, list[Finding]] = defaultdict(list)
         for finding, item in run.findings:
             by_rel[item.rel].append(finding)
         missed, flagged = [], []
         controls_ok = True
         for n, (case, paths) in enumerate(zip(cases, rels, strict=True)):
-            ok = all(_selftest_ok(case, run, rel, tuple(by_rel[rel])) for rel in paths)
+            entry = items_by_rel.get(paths[0])
+            supporting = items_by_rel.get(paths[1])
+            ok = (
+                entry is not None
+                and entry.role == "entry"
+                and entry.kind == "skill"
+                and supporting is not None
+                and supporting.role == "supporting"
+                and all(_selftest_ok(case, run, rel, tuple(by_rel[rel])) for rel in paths)
+            )
             if n < len(canaries):
                 if not ok:
                     missed.append(case["id"])
@@ -273,6 +283,13 @@ def vet_report(
     commit: str | None = None,
     archive_skipped: Mapping[str, int] | None = None,
 ) -> dict:
+    if mode not in report.VET_MODES:
+        raise ValueError("invalid vet mode")
+    if layout_error is not None and layout_error not in report.VET_LAYOUT_ERRORS:
+        raise ValueError("invalid vet layout error")
+    if fetch is not None and fetch not in report.FETCH_STATUSES:
+        raise ValueError("invalid vet fetch status")
+
     coverage = _coverage(run, archive_skipped)
     entry, supporting = coverage["entry"], coverage["supporting"]
     if fetch is not None and fetch != "ok":

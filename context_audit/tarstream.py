@@ -177,6 +177,7 @@ def members(
     """Yield each member and a reader scoped to its file payload."""
     reader = Gunzip(stream, limits.decompressed)
     local: dict[bytes, bytes] = {}
+    pending_local = False
     count = 0
     while (block := _read_exact(reader, _BLOCK)) != _ZERO_BLOCK:
         checksum = sum(block[:148]) + 8 * ord(" ") + sum(block[156:])
@@ -190,6 +191,7 @@ def members(
             data = _read_exact(reader, size)
             if flag == b"x":
                 local.update(_pax_fields(data, _LOCAL_KEYS))
+                pending_local = True
             else:
                 _pax_fields(data, _GLOBAL_KEYS)
             _read_exact(reader, -size % _BLOCK)
@@ -211,6 +213,7 @@ def members(
             # Decimal avoids Python's string-to-int digit ceiling for valid pax sizes.
             size = int(Decimal(local[b"size"].decode("ascii")))
         local.clear()
+        pending_local = False
 
         file_size = size if kind == "file" else 0
         payload = _Payload(reader, file_size)
@@ -224,3 +227,5 @@ def members(
         if data.strip(b"\0"):
             raise ArchiveError("archive-malformed")
     reader.finish()
+    if pending_local:
+        raise ArchiveError("archive-malformed")
