@@ -30,6 +30,7 @@ class Limits:
     tar: TarLimits = TarLimits()
     file_bytes: int = 1_000_000
     written: int = 100 * 1024 * 1024
+    paths: int = 50_000
 
 
 @dataclass(frozen=True)
@@ -52,22 +53,29 @@ def _fold(component: str) -> str:
 class _Names:
     """Every path claimed so far, keyed by its folded components."""
 
-    def __init__(self) -> None:
-        self._wrapper: str | None = None
+    def __init__(self, paths: int) -> None:
+        self.wrapper: str | None = None
+        self._paths = paths
         self._seen: dict[tuple[str, ...], _Seen] = {}
+
+    def _allow(self, new: int) -> None:
+        # Implicit parents count too, so a deep name cannot multiply directories.
+        if len(self._seen) + new > self._paths:
+            raise UnpackError("too-large")
 
     def claim(self, member: Member) -> tuple[str, ...]:
         """Return the components below the wrapper, or raise before anything is written."""
         wrapper, *rest = member.name.split("/")
         if wrapper in ("", ".", ".."):
             raise UnpackError("archive-malformed")
-        if self._wrapper is None:
-            self._wrapper = wrapper
-        elif wrapper != self._wrapper:
+        if self.wrapper is None:
+            self.wrapper = wrapper
+        elif wrapper != self.wrapper:
             raise UnpackError("archive-malformed")
         if not rest:
             if member.kind != "dir" or self._seen.get(()) is not None:
                 raise UnpackError("archive-malformed")
+            self._allow(1)
             self._seen[()] = _Seen((), True, True)
             return ()
         if any(part in ("", ".", "..") for part in rest):
@@ -75,23 +83,26 @@ class _Names:
 
         parts = tuple(rest)
         folded = tuple(_fold(part) for part in parts)
-        updates: dict[tuple[str, ...], _Seen] = {}
+        new: list[int] = []
         for depth in range(1, len(parts)):
             seen = self._seen.get(folded[:depth])
             if seen is None:
-                updates[folded[:depth]] = _Seen(parts[:depth], True, False)
+                new.append(depth)
             elif seen.raw != parts[:depth] or not seen.is_dir:
                 raise UnpackError("archive-malformed")
 
         is_dir = member.kind == "dir"
         seen = self._seen.get(folded)
-        if seen is None:
-            updates[folded] = _Seen(parts, is_dir, True)
-        elif seen.raw != parts or seen.explicit or not (seen.is_dir and is_dir):
-            raise UnpackError("archive-malformed")
-        else:
+        if seen is not None:
+            if seen.raw != parts or seen.explicit or not (seen.is_dir and is_dir):
+                raise UnpackError("archive-malformed")
             seen.explicit = True
-        self._seen.update(updates)
+            # Parents of a known path are already known, so nothing new is claimed.
+            return parts
+        self._allow(len(new) + 1)
+        for depth in new:
+            self._seen[folded[:depth]] = _Seen(parts[:depth], True, False)
+        self._seen[folded] = _Seen(parts, is_dir, True)
         return parts
 
 
@@ -147,7 +158,7 @@ def unpack(stream: BinaryIO, dest: Path, limits: Limits = Limits()) -> Unpacked:
 
 
 def _unpack(stream: BinaryIO, root: int, limits: Limits) -> Unpacked:
-    names = _Names()
+    names = _Names(limits.paths)
     skipped: dict[str, int] = {}
     files = 0
     written = 0
@@ -191,4 +202,7 @@ def _unpack(stream: BinaryIO, root: int, limits: Limits) -> Unpacked:
             os.close(fd)
         written += member.size
         files += 1
+    if names.wrapper is None:
+        # A source archive always holds its wrapper directory.
+        raise UnpackError("archive-malformed")
     return Unpacked(files, skipped)

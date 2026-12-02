@@ -147,20 +147,25 @@ def test_duplicate_member_malformed(tmp_path: Path, typeflag: bytes):
 
 
 @pytest.mark.parametrize(
-    "names",
+    "names, tree",
     [
-        [("w/a", b"0"), ("w/a/b", b"0")],
-        [("w/a/b", b"0"), ("w/a", b"0")],
-        [("w/a/", b"5"), ("w/a", b"0")],
-        [("w/a", b"0"), ("w/a/", b"5")],
-        [("w/a", b"2"), ("w/a/b", b"0")],
+        ([("w/a", b"0"), ("w/a/b", b"0")], {"a": b"first"}),
+        ([("w/a/b", b"0"), ("w/a", b"0")], {"a": None, "a/b": b"first"}),
+        ([("w/a/", b"5"), ("w/a", b"0")], {"a": None}),
+        ([("w/a", b"0"), ("w/a/", b"5")], {"a": b"first"}),
+        ([("w/a", b"2"), ("w/a/b", b"0")], {}),
     ],
 )
-def test_file_directory_conflicts_malformed(tmp_path: Path, names):
+def test_file_directory_conflicts_malformed(tmp_path: Path, names, tree):
     dest = _dest(tmp_path)
-    _fails(_archive(_WRAPPER, *(entry(name, typeflag=flag) for name, flag in names)), dest)
-    # The conflicting member is refused before anything for it is written.
-    assert all(path.name != "b" or path.is_file() for path in dest.rglob("*"))
+    (first, first_flag), (second, second_flag) = names
+    body = b"first" if first_flag == b"0" else b""
+    blocks = (entry(first, body, first_flag), entry(second, b"second" * (second_flag == b"0")))
+    if second_flag != b"0":
+        blocks = (blocks[0], entry(second, typeflag=second_flag))
+    _fails(_archive(_WRAPPER, *blocks), dest)
+    # The earlier member stands and nothing of the refused one was written.
+    assert _tree(dest) == tree
 
 
 def test_directory_listed_after_its_contents_is_accepted(tmp_path: Path):
@@ -211,6 +216,62 @@ def test_written_cap(tmp_path: Path):
         "too-large",
         limits,
     )
+    assert _tree(tmp_path / "two" / "stage" / "dest") == {"a": b"a" * 6}
+
+
+def test_path_cap_counts_implicit_parents(tmp_path: Path):
+    deep = entry("w/a/b/c/d", b"")
+    # The wrapper, three implicit parents and the file make five paths.
+    assert unpack(_archive(_WRAPPER, deep), _dest(tmp_path / "one"), Limits(paths=5)).files == 1
+    dest = _dest(tmp_path / "two")
+    _fails(_archive(_WRAPPER, deep), dest, "too-large", Limits(paths=4))
+    assert _tree(dest) == {}
+    dest = _dest(tmp_path / "three")
+    blocks = [entry(f"w/{i}/x/y", b"") for i in range(3)]
+    _fails(_archive(_WRAPPER, *blocks), dest, "too-large", Limits(paths=9))
+    assert _tree(dest) == {
+        "0": None,
+        "0/x": None,
+        "0/x/y": b"",
+        "1": None,
+        "1/x": None,
+        "1/x/y": b"",
+    }
+
+
+def test_archive_without_members_is_malformed(tmp_path: Path):
+    _fails(_archive(), _dest(tmp_path / "empty"))
+    _fails(io.BytesIO(gzip_tar()), _dest(tmp_path / "bare"))
+    assert unpack(_archive(_WRAPPER), _dest(tmp_path / "wrapper")) == Unpacked(0, {})
+
+
+def test_every_open_refuses_links_and_every_file_is_new(tmp_path: Path, monkeypatch):
+    calls: list[int] = []
+    real_open = os.open
+
+    def spy(path, flags, *args, **kwargs):
+        calls.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    archive = _archive(_WRAPPER, entry("w/d/", typeflag=b"5"), entry("w/d/e/f", b"x"))
+    assert unpack(archive, _dest(tmp_path)).files == 1
+    creates = [flags for flags in calls if flags & os.O_CREAT]
+    assert len(calls) >= 5 and len(creates) == 1
+    assert all(flags & os.O_NOFOLLOW for flags in calls)
+    assert all(flags & os.O_EXCL for flags in creates)
+
+
+def test_payload_over_several_chunks_survives_short_writes(tmp_path: Path, monkeypatch):
+    real_write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: real_write(fd, bytes(data[:7])))
+    body = bytes(range(256)) * 1000 + b"tail"
+    dest = _dest(tmp_path)
+    assert (
+        unpack(_archive(_WRAPPER, entry("w/big", body)), dest, Limits(file_bytes=len(body))).files
+        == 1
+    )
+    assert (dest / "big").read_bytes() == body
 
 
 class _Boom(Exception):
