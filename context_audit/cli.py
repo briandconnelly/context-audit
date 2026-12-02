@@ -1,8 +1,9 @@
-"""The `context-audit` command: inventory, scan, selftest, status, and show.
+"""The `context-audit` command: inventory, scan, selftest, status, show, and vet.
 
 Runs as the `context-audit` console script or as ``python3 -I <repo>/context_audit/cli.py``.
-`scan --json` prints only the closed report from `context_audit.report`; every other
-output is for the owner's terminal and passes third-party text through `escape`.
+`scan --json` prints only the closed report from `context_audit.report`, and `vet` prints
+only its closed report in either mode; every other output is for the owner's terminal and
+passes third-party text through `escape`.
 """
 
 from __future__ import annotations
@@ -18,8 +19,11 @@ import contextlib  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import stat  # noqa: E402
+from pathlib import PurePosixPath  # noqa: E402
+from typing import NoReturn  # noqa: E402
 
-from context_audit import __version__, decider, state  # noqa: E402
+from context_audit import __version__, acquire, decider, stages, state, vet  # noqa: E402
+from context_audit.candidate import CandidateError, Item, Root, Skip, read_item  # noqa: E402
 from context_audit.ingest import from_hook_event, source_id_for  # noqa: E402
 from context_audit.inventory import (  # noqa: E402
     Roots,
@@ -35,6 +39,7 @@ from context_audit.receipts import (  # noqa: E402
     installed_pi_version,
 )
 from context_audit.report import (  # noqa: E402
+    CANDIDATE_ID,
     CAPABILITY_SCOPE,
     CODEX_CAPABILITY,
     FINDING_ID,
@@ -48,6 +53,12 @@ from context_audit.report import (  # noqa: E402
     TOTAL_UNKNOWN,
     UNATTRIBUTED_OBSERVATIONS,
     VERSION_UNKNOWN,
+    VET_BAD_TARGET,
+    VET_EVIDENCE_NOT_KEPT,
+    VET_FORGOTTEN,
+    VET_NOT_FORGOTTEN,
+    VET_STATE_UNUSABLE,
+    VET_USAGE,
     escape,
     is_gap,
     log_finding,
@@ -57,9 +68,12 @@ from context_audit.report import (  # noqa: E402
 from context_audit.rules import Finding  # noqa: E402
 from context_audit.scan import STATIC_BUDGET, ScanResult, scan_fields  # noqa: E402
 from context_audit.selftest import SelfTest, run_selftest  # noqa: E402
+from context_audit.target import Target, TargetError, parse_target  # noqa: E402
 from context_audit.text import Field  # noqa: E402
+from context_audit.vet import new_budget, run_vet, vet_selftest  # noqa: E402
 
 EXIT_OK, EXIT_HIGH, EXIT_USAGE, EXIT_SELFTEST, EXIT_UNAVAILABLE, EXIT_STATE = 0, 1, 2, 3, 4, 5
+EXIT_NOT_SCANNED = 6
 CONTEXT = 80
 TRANSCRIPT_MAX_BYTES = 512 * 1024 * 1024
 SHOW_MAX_RECORDS = 20
@@ -689,6 +703,33 @@ def _show_metadata_source(record: dict, args: argparse.Namespace) -> None:
     print("MCP server: the server is not in the current configuration")
 
 
+def _show_candidate(record: dict, fid: str, state_root: Path) -> None:
+    """Re-read a vetted candidate's file under the same confinement and print the spans."""
+    if not vet.valid_record(record):
+        raise _Unavailable("the candidate's finding record is not valid")
+    name = record["name"] if isinstance(record["name"], str) else ""
+    rel = PurePosixPath(record["rel"])
+    item = Item(record["source_id"], record["kind"], record["role"], name, rel)
+    try:
+        path, subpath, _ = stages.locate(state_root, record["candidate_id"])
+        with Root(path, new_budget(), subpath) as root:
+            fields, digest = read_item(root, item)
+    except stages.StageError:
+        raise _Unavailable("the candidate is no longer staged") from None
+    except CandidateError:
+        raise _Unavailable("the candidate directory cannot be opened now") from None
+    except (Skip, OSError):  # FileNotFoundError included
+        raise _Unavailable("the candidate's file cannot be read now") from None
+    if digest != record["file_digest"]:
+        raise _Unavailable("the candidate's file has changed since it was vetted")
+    result = scan_fields(fields, state_root=state_root, budget=STATIC_BUDGET)
+    match = next((f for f in result.findings if f.finding_id == fid), None)
+    if match is None:
+        raise _Unavailable("the candidate's file no longer produces this finding")
+    print(f"{record['kind']} {escape(record['rel'])}")
+    _print_spans(match, fields)
+
+
 def cmd_show(args: argparse.Namespace) -> int:
     fid = args.finding_id
     if not FINDING_ID.match(fid):
@@ -719,10 +760,239 @@ def cmd_show(args: argparse.Namespace) -> int:
                 reason = str(e)
         else:
             return EXIT_OK
+    try:
+        candidate = stages.find_record(root, fid)
+    except (stages.StageError, state.StateError, OSError):
+        candidate = None
+        if not matches:
+            reason = "the candidate store cannot be read"
+    if candidate is not None:
+        try:
+            _show_candidate(candidate, fid, root)
+        except _Unavailable as e:
+            if not matches:
+                reason = str(e)
+        else:
+            return EXIT_OK
     if metadata is not None:
         _show_metadata_source(metadata, args)
     print(f"evidence unavailable: {reason}")
     return EXIT_UNAVAILABLE
+
+
+# --- vet ---------------------------------------------------------------------------------
+
+
+class _VetUsage(Exception):
+    """The vet arguments are not a valid combination."""
+
+
+class _VetParser(argparse.ArgumentParser):
+    """A parser that never echoes an argument back: every error becomes VET_USAGE."""
+
+    def error(self, message: str) -> NoReturn:
+        raise _VetUsage
+
+
+def _vet_parser() -> argparse.ArgumentParser:
+    p = _VetParser(
+        prog="context-audit vet",
+        description="Scan a skill or plugin that no host has installed; print a closed report.",
+        allow_abbrev=False,
+    )
+    p.add_argument("dir", nargs="?", default=None, help="a local skill or plugin directory")
+    p.add_argument("--url", default=None, help="https://github.com/OWNER/REPO")
+    p.add_argument("--ref", default=None, help="a branch, tag or commit (needs --url)")
+    p.add_argument("--subpath", default=None, help="a directory in the repository (needs --url)")
+    p.add_argument("--forget", default=None, metavar="CANDIDATE_ID", help="remove a candidate")
+    p.add_argument("--json", action="store_true", help="print only the closed report")
+    return p
+
+
+def _vet_usage() -> int:
+    print(VET_USAGE, file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _vet_args(args: argparse.Namespace) -> tuple[str | None, Target | None]:
+    """The absolute candidate path or the parsed target; raises _VetUsage or TargetError."""
+    if sum(a is not None for a in (args.dir, args.url, args.forget)) != 1:
+        raise _VetUsage
+    if args.url is None and (args.ref is not None or args.subpath is not None):
+        raise _VetUsage
+    if args.forget is not None:
+        if args.json or not CANDIDATE_ID.fullmatch(args.forget):
+            raise _VetUsage
+        return None, None
+    if args.url is not None:
+        return None, parse_target(args.url, args.ref, args.subpath)
+    if not args.dir or "\0" in args.dir or ".." in args.dir.split(os.sep):
+        raise _VetUsage
+    return os.path.abspath(args.dir), None
+
+
+def _vet_exit(rep: dict) -> int:
+    if rep["voided"]:
+        return EXIT_SELFTEST
+    if any(f["severity"] == "high" for f in rep["findings"]):
+        return EXIT_HIGH  # findings from files that were scanned are never masked by 6
+    if rep["status"] != "scanned":
+        return EXIT_NOT_SCANNED
+    return EXIT_OK
+
+
+def _vet_directory(state_root: Path, abspath: str) -> dict:
+    stages.expire(state_root)
+    results = [*run_selftest(state_root), vet_selftest(state_root)]
+    candidate_id, generation = stages.register_directory(state_root, abspath)
+    run, layout_error = _vet_run(state_root, Path(abspath), None, candidate_id)
+    records = _finding_records(run, candidate_id)
+    kept = stages.write_findings(state_root, candidate_id, generation, records)
+    rep = vet.vet_report(
+        mode="directory",
+        candidate_id=candidate_id,
+        selftest=results,
+        run=run,
+        layout_error=layout_error,
+    )
+    if not kept and rep["findings"]:
+        rep["messages"].append(VET_EVIDENCE_NOT_KEPT)
+    return rep
+
+
+def _vet_run(
+    state_root: Path, root_path: Path, subpath: PurePosixPath | None, candidate_id: str
+) -> tuple[vet.VetRun | None, str | None]:
+    """Scan one candidate; a rejected layout gives no run and its reason."""
+    try:
+        with Root(root_path, new_budget(), subpath) as root:
+            return run_vet(root, candidate_id=candidate_id, state_root=state_root), None
+    except CandidateError as e:
+        return None, e.reason
+
+
+def _finding_records(run: vet.VetRun | None, candidate_id: str) -> list[dict]:
+    records = []
+    seen: set[str] = set()
+    if run is not None:
+        for f, item in run.findings:
+            if f.finding_id in seen:
+                continue  # first occurrence wins, as in the report
+            seen.add(f.finding_id)
+            result, digest = run.results[item.rel], run.file_digests[item.rel]
+            records.append(
+                vet.finding_record(f, item, result, candidate_id=candidate_id, file_digest=digest)
+            )
+    return records
+
+
+def _vet_url(state_root: Path, results: list[SelfTest], got: acquire.Acquired) -> dict:
+    fetch, located = got.status, None
+    if fetch == "ok" and got.candidate_id is not None:
+        try:
+            located = stages.locate(state_root, got.candidate_id)
+        except stages.StageError:  # forgotten or expired since it was published
+            fetch = "staging-failed"
+        else:
+            if located[2]["generation"] != got.generation:
+                # Another run replaced the stage this run fetched.
+                located, fetch = None, "staging-failed"
+    if located is None or got.candidate_id is None:
+        if fetch == "ok":
+            fetch = "staging-failed"
+        return vet.vet_report(
+            mode="url",
+            candidate_id=None,
+            selftest=results,
+            run=None,
+            fetch=fetch,
+            commit=got.commit,
+        )
+    candidate_id = got.candidate_id
+    tree, subpath, meta = located
+    run, layout_error = _vet_run(state_root, tree, subpath, candidate_id)
+    records = _finding_records(run, candidate_id)
+    kept = stages.write_findings(state_root, candidate_id, meta["generation"], records)
+    rep = vet.vet_report(
+        mode="url",
+        candidate_id=candidate_id,
+        selftest=results,
+        run=run,
+        layout_error=layout_error,
+        fetch="ok",
+        commit=meta["commit"],
+        archive_skipped=meta["skipped"],
+    )
+    if not kept and rep["findings"]:
+        rep["messages"].append(VET_EVIDENCE_NOT_KEPT)
+    return rep
+
+
+def cmd_vet(args: argparse.Namespace) -> int:
+    # Every argument is checked before the state directory is opened or a self-test runs.
+    try:
+        abspath, target = _vet_args(args)
+    except _VetUsage:
+        return _vet_usage()
+    except TargetError:
+        print(VET_BAD_TARGET, file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        state_root = _open_state().absolute()
+        if args.forget is not None:
+            forgotten = stages.forget(state_root, args.forget)
+            print(VET_FORGOTTEN if forgotten else VET_NOT_FORGOTTEN)
+            return EXIT_OK
+        if target is not None:
+            stages.expire(state_root)
+            results = [*run_selftest(state_root), vet_selftest(state_root)]
+            # The one call of `acquire`. It never passes endpoints: only GitHub is reached.
+            rep = _vet_url(state_root, results, acquire.acquire(target, state_root))
+        else:
+            assert abspath is not None
+            rep = _vet_directory(state_root, abspath)
+    except (state.StateError, stages.StageError, OSError):
+        print(VET_STATE_UNUSABLE, file=sys.stderr)
+        return EXIT_STATE
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=True, indent=2))
+    else:
+        _print_vet(rep)
+    return _vet_exit(rep)
+
+
+def _print_vet(rep: dict) -> None:
+    """The closed report for the owner's terminal: every line is built from its values."""
+    print("Self-test (per entry point):")
+    for t in rep["selftest"]:
+        verdict = "passed" if t["passed"] else "FAILED: its negative claims do not hold"
+        print(f"  {t['entry']}: {verdict} (missed {t['missed']}, flagged {t['flagged']})")
+    print(f"Candidate: {rep['candidate_id'] or '-'} ({rep['mode']})")
+    print(f"Status: {rep['status']}")
+    print(f"Layout: {rep['layout'] or '-'}")
+    if rep["layout_error"] is not None:
+        print(f"Layout rejected: {rep['layout_error']}")
+    if rep["fetch"] is not None:
+        print(f"Fetch: {rep['fetch']}")
+    if rep["commit"] is not None:
+        print(f"Commit: {rep['commit']}")
+    cov = rep["coverage"]
+    print("Coverage (files):")
+    for role in ("entry", "supporting"):
+        print(f"  {role}: " + ", ".join(f"{k} {v}" for k, v in cov[role].items()))
+    reasons = ", ".join(f"{k} {v}" for k, v in cov["skipped_by_reason"].items() if v)
+    print(f"  skipped: {cov['skipped']}" + (f" ({reasons})" if reasons else ""))
+    print(f"  other files not read: {cov['other_files']}")
+    print(f"  partial: {'yes' if cov['partial'] else 'no'}")
+    decl = rep["declarations"]
+    hooks = "yes" if decl["command_hooks_present"] else "no"
+    print(f"Declarations: command hooks {hooks}, MCP servers {decl['mcp_servers']}")
+    print(f"Findings: {len(rep['findings'])}")
+    for f in rep["findings"]:
+        where = f"{f['source']} ({f['kind']}, {f['role']}, {f['surface']})"
+        print(f"  {f['severity']}\t{f['finding_id']}\t{'+'.join(f['features'])}\t{where}")
+    for m in rep["messages"]:
+        print(m)
 
 
 # --- entry point -------------------------------------------------------------------------
@@ -752,6 +1022,8 @@ def _parser() -> argparse.ArgumentParser:
     show = with_roots("show", "print the evidence for a finding")
     show.add_argument("finding_id")
     show.set_defaults(func=cmd_show)
+    # `main` hands `vet` to `_vet_parser`; this entry only lists it in the help.
+    sub.add_parser("vet", help="scan a skill or plugin before it is installed", add_help=False)
     return p
 
 
@@ -762,6 +1034,13 @@ def main(argv: list[str] | None = None) -> int:
         if reconfigure is not None:
             with contextlib.suppress(ValueError, OSError):
                 reconfigure(errors="backslashreplace")
+    argv = argv if argv is not None else sys.argv[1:]
+    if argv and argv[0] == "vet":
+        try:
+            vet_args = _vet_parser().parse_args(argv[1:])
+        except _VetUsage:
+            return _vet_usage()
+        return cmd_vet(vet_args)
     args = _parser().parse_args(argv)
     if _host_conflict(args):
         print("context-audit: choose one of --pi and --codex", file=sys.stderr)

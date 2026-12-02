@@ -102,3 +102,63 @@ def test_name_with_a_trailing_newline_is_not_a_safe_name():
 
     assert safe_name("plain-name", "src-0123abcd") == "plain-name"
     assert safe_name("x\n", "src-0123abcd") == "src-0123abcd"
+
+
+def test_vet_messages_are_fixed():
+    from context_audit import report
+
+    names = [
+        "VET_NONE_FLAGGED",
+        "VET_NOT_CLEARANCE",
+        "VET_ARCHIVE_SCOPE",
+        "VET_PARTIAL",
+        "VET_UNREAD",
+        "VET_SKIPPED",
+        "VET_OTHER_FILES",
+        "VET_NOTHING_ASSESSED",
+        "VET_NO_LAYOUT",
+        "VET_AMBIGUOUS_LAYOUT",
+        "VET_NOT_A_DIRECTORY",
+        "VET_NOT_FETCHED",
+        "VET_EVIDENCE",
+        "VET_EVIDENCE_NOT_KEPT",
+    ]
+    messages = [getattr(report, n) for n in names]
+    assert len(set(messages)) == len(messages)
+    assert set(messages) <= report.FIXED_MESSAGES
+    assert report.VET_NONE_FLAGGED == "No directives were flagged in the files scanned."
+    assert report.VET_NOT_CLEARANCE == (
+        "This is not an installation clearance. Executable code and MCP "
+        "server behavior were not assessed."
+    )
+    assert report.VET_NOTHING_ASSESSED == "No entry point of the candidate was assessed."
+    assert report.VET_OTHER_FILES == (
+        "The candidate holds files this command does not read: anything that is not "
+        "Markdown in the places it looks, and plugin content it has no rule for. They were "
+        "not assessed."
+    )
+    assert report.VET_EVIDENCE_NOT_KEPT == (
+        "The evidence for these findings was not kept: the candidate's stage was replaced "
+        "or removed during the scan, or the evidence was too large to store."
+    )
+    assert "--subpath" in report.VET_NO_LAYOUT
+    for cli_message in (
+        report.VET_USAGE,
+        report.VET_BAD_TARGET,
+        report.VET_STATE_UNUSABLE,
+        report.VET_FORGOTTEN,
+        report.VET_NOT_FORGOTTEN,
+    ):
+        assert cli_message.startswith("context-audit vet: ")
+        assert cli_message not in report.FIXED_MESSAGES
+    assert report.VET_STATUSES == (
+        "scanned",
+        "nothing-assessed",
+        "layout-rejected",
+        "fetch-failed",
+    )
+    assert "worker-failed" in report.FETCH_STATUSES
+    assert "budget" in report.VET_SKIP_REASONS
+    assert report.VET_SOURCE_ID.fullmatch("src-0123456789abcdef")
+    assert not report.VET_SOURCE_ID.fullmatch("src-0123abcd")
+    assert report.CANDIDATE_ID.fullmatch("c-0123456789abcdef")
