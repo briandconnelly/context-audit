@@ -51,9 +51,14 @@ def _fold(component: str) -> str:
     return unicodedata.normalize("NFC", component).casefold()
 
 
-# A marketplace manifest that is not written must not read as an absent one, in any
-# spelling a case-insensitive or normalizing file system would serve as it.
-_MANIFEST_PARTS = frozenset(tuple(_fold(p) for p in m.parts) for m in MARKETPLACE_MANIFESTS)
+# A marketplace manifest that is not written, or whose directory is not, must not read
+# as an absent one, in any spelling a case-insensitive or normalizing file system would
+# serve as it: so every manifest path and each of its ancestors is listed.
+_MANIFEST_PARTS = frozenset(
+    folded[:n]
+    for folded in (tuple(_fold(p) for p in m.parts) for m in MARKETPLACE_MANIFESTS)
+    for n in range(1, len(folded) + 1)
+)
 
 
 class _Names:

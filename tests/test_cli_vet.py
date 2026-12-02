@@ -971,3 +971,18 @@ def test_vet_url_plugin_source_missing_is_not_a_directory(github, capsys):
     code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
     assert code == 6 and rep["layout_error"] == "not-a-directory"
     assert report.VET_NOT_A_DIRECTORY in rep["messages"]
+
+
+@pytest.mark.parametrize("dropped", [".claude-plugin", ".agents", ".agents/plugins"])
+def test_vet_url_plugin_dropped_manifest_ancestor_is_bad_manifest(github, capsys, dropped):
+    market = json.dumps({"plugins": [{"name": "p", "source": "./"}]}).encode()
+    blocks = entry("w/", typeflag=b"5") + entry(f"w/{dropped}", typeflag=b"2", linkname=b"x")
+    if dropped == ".claude-plugin":
+        blocks += entry("w/.agents/", typeflag=b"5") + entry("w/.agents/plugins/", typeflag=b"5")
+        blocks += entry("w/.agents/plugins/marketplace.json", market)
+    else:
+        blocks += entry("w/.claude-plugin/", typeflag=b"5")
+        blocks += entry("w/.claude-plugin/marketplace.json", market)
+    github.server.archive_bytes = gzip.compress(blocks + b"\0" * 1024)
+    code, rep = vet_json(capsys, "--url", URL, "--plugin", "p")
+    assert code == 6 and rep["layout_error"] == "bad-manifest"
