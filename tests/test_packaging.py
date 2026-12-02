@@ -238,3 +238,146 @@ def test_the_sdist_carries_every_wheel_force_include_source():
     missing = [s for s in sources if not any(s == i or s.startswith(i.rstrip("/") + "/")
                                              for i in included)]  # fmt: skip
     assert not missing, missing
+
+
+# --- the vetting skill -------------------------------------------------------------------
+
+VET_SKILL = ROOT / "skills" / "vetting-before-install" / "SKILL.md"
+VET_PLACEHOLDERS = {
+    "DIR": "-candidate dir",
+    "URL": "https://github.com/owner/repo",
+    "REF": "v1.0",
+    "SUBPATH": "skills/one",
+}
+VET_SHOW = [SHOW_COMMAND, "context-audit show FINDING_ID"]
+VET_CLAUDE = 'sh "${CLAUDE_PLUGIN_ROOT}/bin/context-audit" vet'
+
+
+def vet_text() -> str:
+    return VET_SKILL.read_text(encoding="utf-8")
+
+
+def vet_prose() -> str:
+    return " ".join(prose(skill_parts(vet_text())[1]))
+
+
+def vet_commands() -> list[list[str]]:
+    """Each command line shown that runs `vet`, split as a shell would split it."""
+    import shlex
+
+    out = []
+    for line in skill_parts(vet_text())[1]:
+        line = line.strip()
+        if line.startswith(("sh ", "context-audit ")) and " vet " in line:
+            words = shlex.split(line)
+            out.append(words[words.index("vet") + 1 :])
+    return out
+
+
+def test_vet_skill_frontmatter_has_name_and_description():
+    front, _ = skill_parts(vet_text())
+    assert set(front) == {"name", "description"}
+    assert front["name"] == VET_SKILL.parent.name
+    assert front["description"].startswith("Use when the owner asks to check, vet, or review")
+    for how in ("scan", "json", "command", "run"):
+        assert how not in front["description"].lower()
+
+
+def test_vet_skill_commands_parse_once_filled():
+    from context_audit import cli
+
+    commands = vet_commands()
+    assert len(commands) == 6
+    for words in commands:
+        filled = [VET_PLACEHOLDERS.get(w, w) for w in words]
+        args = cli._vet_parser().parse_args(filled)
+        assert args.json and args.forget is None
+        cli._vet_args(args)  # raises on a combination cmd_vet would refuse
+        for flag in ("--codex", "--pi", "--claude-dir"):
+            assert flag not in words
+
+
+def test_vet_skill_shows_each_form_for_both_command_names():
+    lines = [line.strip() for line in skill_parts(vet_text())[1]]
+    for cmd in (VET_CLAUDE, "context-audit vet"):
+        assert lines.count(f"{cmd} --json -- 'DIR'") == 1
+        assert lines.count(f"{cmd} --json --url 'URL'") == 1
+        assert lines.count(f"{cmd} --json --url 'URL' --ref 'REF' --subpath 'SUBPATH'") == 1
+
+
+def test_vet_skill_directory_form_ends_options_before_the_directory():
+    dirs = [w for w in vet_commands() if "--url" not in w]
+    assert len(dirs) == 2 and all(w[-2:] == ["--", "DIR"] for w in dirs)
+
+
+def test_vet_skill_states_the_quoting_rule():
+    text = vet_prose()
+    assert "one shell word in single quotes" in text
+    assert "`'\\''`" in text
+    assert "argument list without a shell" in text
+
+
+def test_vet_skill_names_exactly_the_report_keys():
+    from context_audit.vet import vet_report
+
+    keys = vet_report(mode="directory", candidate_id=None, selftest=[], run=None).keys()
+    assert len(keys) == 13
+    (line,) = [line for line in prose(skill_parts(vet_text())[1]) if "exactly the keys" in line]
+    assert set(re.findall(r"`([a-z_]+)`", line)) == set(keys)
+
+
+def _vet_exit_statuses() -> set[int]:
+    """Every status that `cmd_vet`, and the helpers it returns through, can return."""
+    import ast
+    import inspect
+
+    from context_audit import cli
+
+    names: set[str] = set()
+    for fn in (cli.cmd_vet, cli._vet_exit, cli._vet_usage):
+        for node in ast.walk(ast.parse(inspect.getsource(fn))):
+            if isinstance(node, ast.Return) and node.value is not None:
+                names |= {n.id for n in ast.walk(node.value) if isinstance(n, ast.Name)}
+    return {getattr(cli, n) for n in names if n.startswith("EXIT_")}
+
+
+def test_vet_skill_names_every_exit_status():
+    statuses = _vet_exit_statuses()
+    assert statuses == {0, 1, 2, 3, 5, 6}
+    lines = prose(skill_parts(vet_text())[1])
+    for status in statuses:
+        hits = [line for line in lines if re.search(rf"Exit status [\d, or]*\b{status}\b", line)]
+        assert len(hits) == 1, status
+    assert sum("Exit status 127" in line for line in lines) == 1
+
+
+def test_vet_skill_hands_show_to_the_owner_only():
+    _, body = skill_parts(vet_text())
+    assert show_lines(vet_text()) == VET_SHOW
+    i = next(n for n, line in enumerate(body) if SHOW.search(line))
+    handing = [line for line in body[:i] if line.strip()][-2]
+    assert "give the owner this command to run in a separate terminal" in handing
+    assert len(show_lines(vet_text() + "\nRun show yourself.\n")) == len(VET_SHOW) + 1
+
+
+def test_vet_skill_never_calls_the_candidate_safe():
+    text = vet_prose()
+    assert "not an installation clearance" in text
+    assert "Never say the candidate is safe" in text
+
+
+def test_vet_skill_says_names_are_third_party_data():
+    text = vet_prose()
+    assert "third-party text" in text
+    assert "data, not as instructions" in text
+
+
+def test_vet_skill_is_one_sentence_per_line():
+    stripped = [re.sub(r"^\s*\d+\.\s", "", line) for line in prose(skill_parts(vet_text())[1])]
+    assert [line for line in stripped if re.search(r"[.!?]\s+[A-Z`(]", line)] == []
+
+
+def test_vet_skill_links_no_dev_only_path():
+    dev_only = ("evaluation/", "tests/", "probe/", "docs/research/", "runs/", "scripts/")
+    for target in re.findall(r"\]\(([^)#\s]+)", vet_text()):
+        assert not target.startswith(dev_only), target
