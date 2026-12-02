@@ -74,7 +74,6 @@ from context_audit.vet import new_budget, run_vet, vet_selftest  # noqa: E402
 
 EXIT_OK, EXIT_HIGH, EXIT_USAGE, EXIT_SELFTEST, EXIT_UNAVAILABLE, EXIT_STATE = 0, 1, 2, 3, 4, 5
 EXIT_NOT_SCANNED = 6
-EXIT_NOT_SCANNED = 6
 CONTEXT = 80
 TRANSCRIPT_MAX_BYTES = 512 * 1024 * 1024
 SHOW_MAX_RECORDS = 20
@@ -763,7 +762,7 @@ def cmd_show(args: argparse.Namespace) -> int:
             return EXIT_OK
     try:
         candidate = stages.find_record(root, fid)
-    except (stages.StageError, OSError):
+    except (stages.StageError, state.StateError, OSError):
         candidate = None
         if not matches:
             reason = "the candidate store cannot be read"
