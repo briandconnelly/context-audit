@@ -113,6 +113,7 @@ Use `--codex` on `inventory`, `scan`, `status`, or `show` to select the Codex in
 ### Claude Code
 
 - **On disk**, by `scan`: skills (`skills/*/SKILL.md`) in your Claude Code directory, its plugins, and the project's `.claude/`; commands and agents (the top-level `.md` files of `commands/` and `agents/`) in the same three places; and prompt hooks in plugins' `hooks/hooks.json`.
+  In a `hooks.json`, an event whose name is longer than 200 characters is not scanned, and the file is counted once as a `malformed` skipped source for all such events; its other events are scanned as usual. A file whose remaining prompt-hook locators would exceed 1,000,000 characters in all (event-name length times hook entries, summed over events) is skipped whole as `malformed`; one that grows past that bound, or stops being the expected shape, between enumeration and scanning is reported with the outcome `unreadable` instead. These are the same bounds `vet` applies (see below), which counts each dropped event separately.
   A symlinked skill directory is scanned when its target stays inside the same root; one that leaves it is skipped, and `scan --json` counts skipped sources by reason.
   A directory with more than 10,000 entries (counted before any are filtered) is skipped whole as `too-many`, and one that cannot be listed is skipped as `not-regular`; neither drops out of the counts silently.
   An installed plugin's root `CLAUDE.md` and `AGENTS.md` are scanned too, as skills.
