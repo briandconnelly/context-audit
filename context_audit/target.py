@@ -1,4 +1,4 @@
-"""Parse and validate a `vet --url` target: a GitHub URL, an optional ref and subpath.
+"""Parse and validate a `vet --url` target: a GitHub URL, an optional ref, subpath or plugin.
 
 Pure string checks. This module imports nothing that opens a socket, so the parent
 process can validate a target without loading network code; the fetch worker calls
@@ -24,12 +24,19 @@ _URL_FORBIDDEN = frozenset("%\\?#@")
 _REF_FORBIDDEN = frozenset("~^:?*[\\% ")
 _MAX_REF = 255
 _MAX_SUBPATH_BYTES = 1024
+# The marketplace manifests `--plugin` reads: Claude Code's, then Codex's.
+MARKETPLACE_MANIFESTS = (
+    PurePosixPath(".claude-plugin/marketplace.json"),
+    PurePosixPath(".agents/plugins/marketplace.json"),
+)
+PLUGIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # used with fullmatch
 
 
 class TargetError(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
-        self.reason = reason  # "bad-url" | "host-not-allowed" | "bad-ref" | "bad-subpath"
+        # "bad-url" | "host-not-allowed" | "bad-ref" | "bad-subpath" | "bad-plugin"
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -38,6 +45,7 @@ class Target:
     repo: str
     ref: str | None
     subpath: PurePosixPath | None
+    plugin: str | None = None  # a marketplace plugin name, resolved after the fetch
 
 
 def _is_control(c: str) -> bool:
@@ -82,7 +90,9 @@ def check_parts(owner: str, repo: str, ref: str | None) -> None:
         _check_ref(ref)
 
 
-def parse_target(url: str, ref: str | None, subpath: str | None) -> Target:
+def parse_target(
+    url: str, ref: str | None, subpath: str | None, plugin: str | None = None
+) -> Target:
     if (
         not url.isascii()
         or any(_is_control(c) or c.isspace() or c in _URL_FORBIDDEN for c in url)
@@ -101,7 +111,10 @@ def parse_target(url: str, ref: str | None, subpath: str | None) -> Target:
         raise TargetError("bad-url")
     owner, repo = segments
     check_parts(owner, repo, ref)
-    return Target(owner, repo, ref, None if subpath is None else _parse_subpath(subpath))
+    if plugin is not None and not PLUGIN_NAME.fullmatch(plugin):
+        raise TargetError("bad-plugin")
+    parsed = None if subpath is None else _parse_subpath(subpath)
+    return Target(owner, repo, ref, parsed, plugin)
 
 
 def subpath_text(target: Target) -> str:

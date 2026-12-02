@@ -151,7 +151,9 @@ def _valid_meta(meta: object) -> bool:
         except TargetError:
             return False
     return all(
-        key in ("link", "special", "too-large") and type(count) is int and count >= 0
+        key in ("link", "special", "too-large", "unsupported-declaration")
+        and type(count) is int
+        and count >= 0
         for key, count in skipped.items()
     )
 
