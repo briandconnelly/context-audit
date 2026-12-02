@@ -25,6 +25,8 @@ _MAX_BYTES = 500 * 1024 * 1024
 _TEMP_MAX_AGE = 60 * 60
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _TOKEN = re.compile(r"[0-9a-f]{16}")
+_META_MAX_BYTES = 64 * 1024
+_FINDINGS_MAX_BYTES = 32 * 1024 * 1024
 _META_KEYS = {"mode", "root", "commit", "subpath", "skipped", "created", "generation"}
 
 
@@ -90,14 +92,18 @@ def _is_directory(info: os.stat_result | None) -> bool:
     return info is not None and stat.S_ISDIR(info.st_mode)
 
 
-def _read_json(parent: int, name: str) -> object:
+def _read_json(parent: int, name: str, max_bytes: int) -> object:
+    """The JSON value in a regular file of at most max_bytes; None for anything else. It
+    runs under the state lock, so it never reads more than max_bytes + 1."""
     try:
         fd = os.open(
             name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent
         )
         with os.fdopen(fd, "rb") as f:
             if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                return json.load(f)
+                data = f.read(max_bytes + 1)
+                if len(data) <= max_bytes:
+                    return json.loads(data)
     except (OSError, ValueError, RecursionError):
         pass
     return None
@@ -151,7 +157,7 @@ def _valid_meta(meta: object) -> bool:
 
 
 def _meta(stage: int) -> dict | None:
-    meta = _read_json(stage, "meta.json")
+    meta = _read_json(stage, "meta.json", _META_MAX_BYTES)
     return meta if isinstance(meta, dict) and _valid_meta(meta) else None
 
 
@@ -300,7 +306,9 @@ def register_directory(state_root: Path, abspath: str) -> tuple[str, str]:
                         previous and previous["mode"] != "directory"
                     ):
                         raise StageError("candidate stage is not a directory registration")
-                    generation = previous["generation"] if previous else secrets.token_hex(8)
+                    # Every run gets its own generation, so an older run that finishes
+                    # later cannot overwrite a newer run's findings.
+                    generation = secrets.token_hex(8)
                     meta = {
                         "mode": "directory",
                         "root": abspath,
@@ -362,15 +370,8 @@ def publish(
                 info = _info(store, candidate_id)
                 if info is not None and not stat.S_ISDIR(info.st_mode):
                     raise StageError("candidate stage is not a directory")
-                if info is not None:
-                    with _directory(store, candidate_id) as stage:
-                        tree = _info(stage, "tree")
-                        if tree is not None:
-                            generation = _refresh_url(
-                                store, stage, candidate_id, parent.name, now, trash
-                            )
-                            if generation is not None:
-                                return generation
+                # The fresh, validated extraction always replaces an existing stage, so a
+                # cached tree that was altered never stands in for a new fetch.
                 with _directory(store, parent.name) as stage:
                     if not _is_directory(_info(stage, "tree")):
                         raise StageError("candidate temp tree is unavailable")
@@ -391,20 +392,6 @@ def publish(
                 return generation
         finally:
             _remove(store, parent.name)
-
-
-def _refresh_url(
-    store: int, stage: int, candidate_id: str, temp: str, now: float, trash: list[str]
-) -> str | None:
-    meta = _meta(stage)
-    if meta is None or meta["mode"] != "url":
-        return None
-    if not _is_directory(_info(stage, "tree")):
-        raise StageError("existing URL stage is unusable")
-    targets = _expiry_targets(store, now, keep=candidate_id, temp=temp)
-    with _retire(store, [*targets, temp], trash):
-        _write_json(stage, "meta.json", {**meta, "created": now})
-    return meta["generation"]
 
 
 def discard(temp: Path) -> None:
@@ -474,7 +461,7 @@ def find_record(state_root: Path, finding_id: str) -> dict | None:
                     rank = (meta["created"], name)
                     if best is not None and rank <= best:
                         continue
-                    records = _read_json(stage, "findings.json")
+                    records = _read_json(stage, "findings.json", _FINDINGS_MAX_BYTES)
                     if isinstance(records, list):
                         for record in records:
                             if isinstance(record, dict) and record.get("finding_id") == finding_id:

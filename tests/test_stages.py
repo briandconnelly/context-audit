@@ -130,25 +130,26 @@ def test_publish_new_stage(root, monkeypatch):
     assert json.loads((tree.parent / "meta.json").read_bytes()) == meta
 
 
-def test_publish_existing_stage_is_kept_and_temp_removed(root, monkeypatch):
+def test_publish_over_existing_stage_uses_the_fresh_extraction(root, monkeypatch):
     now = time.time()
     _at(now, monkeypatch)
     candidate_id, generation = _publish(root, size=10)
     records = [{"finding_id": "f", "file_digest": "original"}]
     assert stages.write_findings(root, candidate_id, generation, records)
     tree, _, original = stages.locate(root, candidate_id)
+    (tree / "altered").touch()  # a cached tree changed after it was published
     _at(now + 1, monkeypatch)
     temp = stages.temp_tree(root)
     (temp / "replacement").touch()
-    assert (
-        stages.publish(root, candidate_id, temp, commit=COMMIT, subpath="", skipped={})
-        == generation
-    )
+    fresh = stages.publish(root, candidate_id, temp, commit=COMMIT, subpath="", skipped={})
+    assert fresh != generation
     assert not temp.parent.exists()
-    assert (tree / "file").stat().st_size == 10
-    assert not (tree / "replacement").exists()
-    assert stages.locate(root, candidate_id) == (tree, None, {**original, "created": now + 1})
-    assert stages.find_record(root, "f") == records[0]
+    assert sorted(p.name for p in tree.iterdir()) == ["replacement"]
+    assert stages.locate(root, candidate_id) == (
+        tree, None, {**original, "created": now + 1, "generation": fresh},
+    )  # fmt: skip
+    assert stages.find_record(root, "f") is None
+    assert not stages.write_findings(root, candidate_id, generation, records)
 
 
 @pytest.mark.parametrize("metadata", ["invalid", "missing", "directory"])
@@ -215,7 +216,8 @@ def test_write_findings_replaces_earlier_records(root, tmp_path, monkeypatch):
     new = {"finding_id": "f", "file_digest": "new"}
     assert stages.write_findings(root, candidate_id, generation, [old, {"finding_id": "other"}])
     _at(now + 1, monkeypatch)
-    assert stages.register_directory(root, str(tmp_path)) == (candidate_id, generation)
+    again, generation = stages.register_directory(root, str(tmp_path))
+    assert again == candidate_id
     assert stages.locate(root, candidate_id) == (
         tmp_path,
         None,
@@ -416,3 +418,36 @@ def test_events_log_and_counters_untouched(root, tmp_path):
     stages.expire(root, time.time() + 8 * DAY)
     assert not (root / "events.jsonl").exists()
     assert not (root / "counters.json").exists()
+
+
+def test_each_directory_registration_gets_a_fresh_generation(root, tmp_path):
+    candidate_id, older = stages.register_directory(root, str(tmp_path))
+    again, newer = stages.register_directory(root, str(tmp_path))
+    assert again == candidate_id and newer != older
+    assert stages.write_findings(root, candidate_id, newer, [{"finding_id": "new"}])
+    # The older, slower run finishes last: its findings are not kept.
+    assert not stages.write_findings(root, candidate_id, older, [{"finding_id": "old"}])
+    assert stages.find_record(root, "new") == {"finding_id": "new"}
+    assert stages.find_record(root, "old") is None
+
+
+def test_oversized_meta_reads_as_invalid(root, tmp_path):
+    candidate_id, _ = stages.register_directory(root, str(tmp_path))
+    meta_path = root / "candidates" / candidate_id / "meta.json"
+    meta = json.loads(meta_path.read_bytes())
+    meta_path.write_text(json.dumps(meta) + " " * (64 * 1024), encoding="utf-8")
+    with pytest.raises(stages.StageError):
+        stages.locate(root, candidate_id)
+    meta_path.write_text(json.dumps(meta) + " " * 100, encoding="utf-8")
+    assert stages.locate(root, candidate_id)[2] == meta
+
+
+def test_oversized_findings_read_as_absent(root, tmp_path):
+    candidate_id, generation = stages.register_directory(root, str(tmp_path))
+    record = {"finding_id": "f", "pad": "x" * 100}
+    assert stages.write_findings(root, candidate_id, generation, [record])
+    findings = root / "candidates" / candidate_id / "findings.json"
+    findings.write_text(json.dumps([record]) + " " * (32 * MIB), encoding="utf-8")
+    assert stages.find_record(root, "f") is None
+    findings.write_text(json.dumps([record]), encoding="utf-8")
+    assert stages.find_record(root, "f") == record

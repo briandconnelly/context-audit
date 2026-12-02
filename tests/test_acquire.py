@@ -94,7 +94,7 @@ def test_subpath_is_part_of_the_candidate_id(root, github):
     assert result.candidate_id == stages.url_id("Owner", "Repo", COMMIT, "skills/a")
 
 
-def test_same_commit_twice_reuses_stage(root, github):
+def test_same_commit_twice_replaces_stage_with_fresh_extraction(root, github):
     _, endpoints = github
     first = acquire.acquire(TARGET, root, endpoints)
     assert first.candidate_id is not None
@@ -102,7 +102,7 @@ def test_same_commit_twice_reuses_stage(root, github):
     second = acquire.acquire(TARGET, root, endpoints)
     assert second == first
     assert _stages(root) == [first.candidate_id]
-    assert stages.locate(root, first.candidate_id)[2]["generation"] == generation
+    assert stages.locate(root, first.candidate_id)[2]["generation"] != generation
     assert _temps(root) == []
 
 

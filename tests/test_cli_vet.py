@@ -667,3 +667,19 @@ def test_human_output_counts_other_files(env, capsys):
     assert code == 0
     assert "  other files not read: 1" in out.splitlines()
     assert report.VET_OTHER_FILES in out
+
+
+def test_newer_run_during_scan_keeps_its_evidence_not_this_one(env, capsys, monkeypatch):
+    cand = env["tmp"] / "cand"
+    skill(cand, CANARY)
+    real = cli.run_vet
+
+    def overtaken(root, *, candidate_id, state_root):
+        run = real(root, candidate_id=candidate_id, state_root=state_root)
+        stages.register_directory(state_root, str(cand))  # a newer run registers meanwhile
+        return run
+
+    monkeypatch.setattr(cli, "run_vet", overtaken)
+    code, rep = vet_json(capsys, str(cand))
+    assert code == 1
+    assert report.VET_EVIDENCE_NOT_KEPT in rep["messages"]
