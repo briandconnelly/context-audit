@@ -284,8 +284,16 @@ class _Walker:
             elif name.endswith(".md") and name not in exclude:
                 self.item(kind, role, PurePosixPath(name).stem, below)
 
+    def odd(self, top: dict[str, str], name: str) -> bool:
+        """Count a top-level link or special file the walker would have read."""
+        typ = top.get(name)
+        if typ in ("link", "special"):
+            self.skipped[typ] += 1
+            return True
+        return False
+
     def skills(self, top: dict[str, str]) -> None:
-        if top.get("skills") != "dir":
+        if self.odd(top, "skills") or top.get("skills") != "dir":
             return
         for name, typ in self.listdir(PurePosixPath("skills")) or []:
             rel = PurePosixPath("skills", name)
@@ -392,6 +400,7 @@ def enumerate_candidate(root: Root, candidate_id: str) -> Enumeration:
             walk.mcp(top)
         else:
             walk.manifest(_MARKERS[layout])
+            walk.odd(top, ".mcp.json")  # in a skill, the walk of the root counts it
             walk.mcp(top)
             walk.skills(top)
             if layout == "claude-plugin":
@@ -402,9 +411,9 @@ def enumerate_candidate(root: Root, candidate_id: str) -> Enumeration:
                     elif typ == "dir":
                         walk.markdown(PurePosixPath(folder), kind, "entry")
                 walk.hooks(top)
-                for name in ("CLAUDE.md", "AGENTS.md", ".mcp.json"):
+                for name in ("CLAUDE.md", "AGENTS.md"):
                     typ = top.get(name)
-                    if typ == "file" and name != ".mcp.json":
+                    if typ == "file":
                         walk.item("instruction_file", "entry", name, PurePosixPath(name))
                     elif typ in ("link", "special"):
                         walk.skipped[typ] += 1

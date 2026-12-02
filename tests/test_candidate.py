@@ -279,6 +279,44 @@ def test_hook_of_another_type_is_unsupported_declaration(tmp_path):
     assert e.command_hooks_present
 
 
+@pytest.mark.parametrize("kind", [".claude-plugin", ".codex-plugin"])
+def test_symlinked_skills_dir_counts_link(tmp_path, kind):
+    put(tmp_path, "elsewhere/a/SKILL.md", SKILL)
+    root = plugin(tmp_path / "p", kind=kind)
+    (root / "skills").symlink_to(tmp_path / "elsewhere")
+    e = enum(root)
+    assert e.items == () and e.skipped == {"link": 1}
+
+
+@pytest.mark.parametrize("kind", ["skill", ".claude-plugin", ".codex-plugin"])
+def test_mcp_json_link_counted_once_in_each_layout(tmp_path, kind):
+    target = put(tmp_path, "real.json", json.dumps({"mcpServers": {"a": {}}}))
+    root = tmp_path / "c"
+    if kind == "skill":
+        put(root, "SKILL.md", SKILL)
+    else:
+        plugin(root, kind=kind)
+    (root / ".mcp.json").symlink_to(target)
+    e = enum(root)
+    assert e.skipped == {"link": 1} and e.mcp_servers == 0
+
+
+@pytest.mark.parametrize("how", ["dir-link", "dir-special", "file-link"])
+def test_linked_or_special_hooks_count_once(tmp_path, how):
+    good = put(tmp_path, "real/hooks.json", hooks({"type": "prompt", "prompt": "p"}))
+    root = plugin(tmp_path / "c")
+    if how == "dir-link":
+        (root / "hooks").symlink_to(good.parent)
+    elif how == "dir-special":
+        os.mkfifo(root / "hooks")
+    else:
+        (root / "hooks").mkdir()
+        (root / "hooks/hooks.json").symlink_to(good)
+    e = enum(root)
+    expected = "special" if how == "dir-special" else "link"
+    assert e.items == () and e.skipped == {expected: 1}
+
+
 def test_root_claude_md_is_read_whole(tmp_path):
     root = plugin(tmp_path)
     text = "---\ndescription: hidden\n---\nBody.\n"
