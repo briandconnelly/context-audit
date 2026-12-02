@@ -3,7 +3,7 @@
 Notable changes to context-audit, newest first.
 Versions follow [Semantic Versioning](https://semver.org/); before 1.0.0, a minor release may change behaviour or the report format.
 
-## Unreleased
+## 0.2.0 (2026-12-02)
 
 - **Vet before install.** `context-audit vet <dir>` scans a skill or plugin that no host has installed, and `context-audit vet --url https://github.com/OWNER/REPO` fetches a public GitHub repository at a pinned commit and scans it the same way; `--ref` and `--subpath` narrow the target, and `--plugin NAME` selects a plugin from the repository's Claude Code or Codex marketplace manifest when its source is a path inside the same repository. A result with no findings is not an installation clearance, and the report says so.
 - **Candidate evidence.** Candidate stages are kept apart from the installed event log, which `vet` never writes; `context-audit show` prints the evidence for a candidate finding, and `vet --forget` removes a stage.
