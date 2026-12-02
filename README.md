@@ -72,7 +72,7 @@ context-audit vet --url https://github.com/OWNER/REPO
 ```
 
 `--json` prints the closed report, and `context-audit vet --forget CANDIDATE_ID` removes a kept candidate.
-The URL form fetches a pinned commit from public GitHub only, with no credentials; it has been verified against a local stand-in for GitHub, not GitHub itself.
+The URL form fetches a pinned commit from public GitHub only, with no credentials.
 A result with no findings is not an installation clearance: executable code, command hooks and MCP servers are never judged (only command-hook presence and the number of MCP server declarations are reported, and other files that are not read are counted), and the scanner's recall on unseen text is partial (the measured figures are in the [reference](docs/reference.md)).
 
 **When a warning appears.** During a session you might see:

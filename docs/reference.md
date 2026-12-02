@@ -297,7 +297,9 @@ The archive request for that commit must answer exactly one redirect whose schem
 Statuses: 404, 409 and 422 are `not-found`; 429 is `rate-limited`, as is 403 with an `x-ratelimit-remaining: 0` or `Retry-After` header; every other status is `transport-failed`; a socket timeout is `timeout`; an oversized response is `too-large`.
 The fetch and the extraction run in a supervised child process killed at the deadline, whose reply is one validated JSON line; anything else is `worker-failed`.
 Nothing the remote sent reaches either output stream.
-The fetch has been verified only against a local stand-in for GitHub, not against GitHub itself, until a live check is run.
+The tests run the fetch against a local stand-in for GitHub.
+It was also checked by hand against GitHub itself on 2026-12-02, outside the tests: one public repository fetched and scanned at its default branch with a `--subpath`, and one ref that does not exist, which was reported `not-found`.
+GitHub can change how its archive redirect is written; if it no longer names the repository and the exact commit as the fetch expects, the fetch fails as `transport-failed` and scans nothing.
 
 The archive is parsed and written by the command itself.
 Only regular files and directories are written, with exclusive creation and fixed modes; the archive's modes, owners and times are never applied, and every member must share one top-level wrapper directory, which is stripped.
