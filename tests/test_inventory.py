@@ -470,6 +470,50 @@ def test_wrong_shaped_hooks_json_is_malformed(tmp_path):
     assert [s.skipped for s in hooks] == ["malformed"]
 
 
+def test_long_hook_event_is_dropped_and_siblings_kept(tmp_path):
+    # Issue #51: each prompt's locator holds its event name, so a long name times many
+    # hooks amplifies a small file into huge locator text.
+    roots = make_roots(tmp_path)
+    plug = install_plugin(roots)
+    many = [{"hooks": [{"type": "prompt", "prompt": ""}] * 1000}]
+    one = [{"hooks": [{"type": "prompt", "prompt": "p"}]}]
+    doc = {"hooks": {"E" * 10_000: many, "Stop": one}}
+    write(plug / "hooks" / "hooks.json", json.dumps(doc))
+    hooks = [s for s in enumerate_sources(roots) if s.path and s.path.name == "hooks.json"]
+    assert sorted(s.skipped for s in hooks) == ["", "malformed"]
+    (ok,) = [s for s in hooks if not s.skipped]
+    assert [f.locator for f in read_fields(ok)] == ["hooks.Stop[0].hooks[0].prompt"]
+
+
+def test_hook_locator_total_over_bound_is_malformed(tmp_path):
+    roots = make_roots(tmp_path)
+    plug = install_plugin(roots)
+    name = "E" * inventory.MAX_HOOK_EVENT_CHARS
+    count = inventory.MAX_HOOK_LOCATOR_CHARS // len(name) + 1
+    doc = {"hooks": {name: [{"hooks": [{"type": "prompt", "prompt": ""}] * count}]}}
+    write(plug / "hooks" / "hooks.json", json.dumps(doc))
+    hooks = [s for s in enumerate_sources(roots) if s.path and s.path.name == "hooks.json"]
+    assert [s.skipped for s in hooks] == ["malformed"]
+
+
+def test_hook_file_grown_past_bound_after_enumeration_is_unreadable(tmp_path):
+    roots = make_roots(tmp_path)
+    plug = install_plugin(roots)
+    hooks_json = plug / "hooks" / "hooks.json"
+    write(
+        hooks_json,
+        json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "prompt", "prompt": "p"}]}]}}),
+    )
+    (s,) = by_kind(enumerate_sources(roots), "hook_prompt")
+    name = "E" * inventory.MAX_HOOK_EVENT_CHARS
+    count = inventory.MAX_HOOK_LOCATOR_CHARS // len(name) + 1
+    write(
+        hooks_json,
+        json.dumps({"hooks": {name: [{"hooks": [{"type": "prompt", "prompt": ""}] * count}]}}),
+    )
+    assert inventory.read_source(s) == ([], False)
+
+
 def test_malformed_and_relative_plugin_entries(tmp_path):
     roots = make_roots(tmp_path)
     reg = {
