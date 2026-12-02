@@ -444,3 +444,35 @@ def test_vet_skill_review_wording():
     assert "detects only some directives" in text and "catches only" not in text
     assert "every non-zero count other than `scanned`" in text
     assert "normal outcome" not in text
+
+
+def _vet_reference() -> str:
+    text = (ROOT / "docs" / "reference.md").read_text(encoding="utf-8")
+    start = text.index("## Vetting before install")
+    return text[start : text.index("\n## ", start + 1)]
+
+
+def test_vet_reference_states_the_reviewed_behaviour():
+    ref = " ".join(_vet_reference().split())
+    for phrase in (
+        "`status` is `scanned` only when at least one entry item was scanned or partly scanned",
+        "`other_files`",
+        "in any case",
+        "but every item already enumerated is still read",
+        "Only the byte allowance and the deadline stop reads",
+        "it is counted `unreadable` under `coverage.entry` or `coverage.supporting`",
+        "an archive member over 1,000,000 bytes that was not written",
+        "a member name that holds a control character or a backslash or is not valid UTF-8",
+        "each successful fetch replaces it with the freshly extracted tree",
+        "Every run, of either kind, gives the stage a new generation",
+        "The state directory is trusted as the owner's own",
+    ):
+        assert phrase in ref, phrase
+    assert "counted but never judged" not in ref
+    assert "is immutable" not in ref
+
+
+def test_readme_does_not_say_code_is_counted():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "counted but never judged" not in readme
+    assert "only command-hook presence and the number of MCP server declarations" in readme

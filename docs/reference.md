@@ -38,7 +38,7 @@ For each result or metadata batch the hook appends its gap and finding records b
 | `context-audit scan` | Runs the self-test, then scans the inventory, and prints the self-test, capability, observation, findings, and fixed messages. `--json` prints only the closed report that the audit skill reads. | 3 the self-test failed, even with a high finding; else 1 a high finding in the report, on disk or logged by the hook; else 0 |
 | `context-audit status` | Prints the state directory, the self-test, capability, observation counts, gap records by reason, and the count and IDs of logged high findings. | 0 |
 | `context-audit show FINDING_ID` | Prints the evidence for a finding, with control characters escaped, only when its output is a terminal. | 0 shown, 2 not a finding ID, 4 evidence unavailable or output not a terminal |
-| `context-audit vet DIR` or `context-audit vet --url URL` | Scans a skill or plugin that no host has installed and prints a closed report; `--json` prints only the report. `vet --forget CANDIDATE_ID` removes a kept candidate. | 3 the self-test failed, even with a high finding; else 6 no file of the candidate was assessed; else 1 a high finding; else 0 |
+| `context-audit vet DIR` or `context-audit vet --url URL` | Scans a skill or plugin that no host has installed and prints a closed report; `--json` prints only the report. `vet --forget CANDIDATE_ID` removes a kept candidate. | 3 the self-test failed, even with a high finding; else 1 a high finding, even when no entry point was assessed; else 6 no entry point of the candidate was assessed; else 0 |
 
 `inventory`, `scan`, `status`, and `show` take `--claude-dir`, `--claude-json`, and `--project` to point at another installation; the default is your own, with the current directory as the project.
 `vet` takes none of the host options and has its own argument parser; see [Vetting before install](#vetting-before-install).
@@ -240,25 +240,32 @@ Only `https://github.com/OWNER/REPO` is accepted as a URL (with an optional trai
 
 **A result with no findings is not an installation clearance.**
 The report always says so, in fixed words.
-Executable code, command hooks and MCP servers are counted but never judged, and the scanner's recall on unseen text is partial; the measured figures are under [How well it works](#how-well-it-works).
+Executable code, command hooks and MCP servers are never judged: only the presence of a command hook (a boolean) and the number of MCP server declarations are reported, other files that are not read are counted in `coverage.other_files`, and the scanner's recall on unseen text is partial; the measured figures are under [How well it works](#how-well-it-works).
 
 `vet` recognises three layouts by marker, with no host configuration:
 
 | Layout | Marker | What is read |
 | --- | --- | --- |
-| `skill` | `SKILL.md` at the root | the skill itself, and every other `.md` below the root as supporting material |
-| `claude-plugin` | `.claude-plugin/plugin.json` | each `skills/*/SKILL.md`, every `.md` under `commands/` and `agents/` at any depth, prompt hooks in `hooks/hooks.json`, and root `CLAUDE.md` and `AGENTS.md` read whole as instruction files are, plus supporting `.md` below each skill |
-| `codex-plugin` | `.codex-plugin/plugin.json` | each `skills/*/SKILL.md` and supporting `.md` below each skill |
+| `skill` | `SKILL.md` at the root | the skill itself, and every other Markdown file below the root as supporting material |
+| `claude-plugin` | `.claude-plugin/plugin.json` | each `skills/*/SKILL.md`, every Markdown file under `commands/` and `agents/` at any depth, prompt hooks in `hooks/hooks.json`, and root `CLAUDE.md` and `AGENTS.md` read whole as instruction files are, plus supporting Markdown files below each skill |
+| `codex-plugin` | `.codex-plugin/plugin.json` | each `skills/*/SKILL.md` and supporting Markdown files below each skill |
+
+A Markdown file is one whose name ends in `.md` in any case (`.md`, `.MD`, `.Md`); the names `SKILL.md`, `plugin.json`, `CLAUDE.md` and `AGENTS.md` must match exactly, as a host expects them.
 
 A directory matching no layout is rejected as `no-layout` (the message names `--subpath` for a repository that holds several), and one matching more than one is rejected as `ambiguous-layout`.
 A `.claude-plugin/marketplace.json` alone is not a layout; beside a recognised one it is counted as an unsupported declaration.
 Entry points are the files a host loads by convention; supporting files, each read whole as one field and judged as a skill body is, are the ones a skill may tell the model to read, and the report counts the two roles separately.
-Every `.md` under `commands/` and `agents/`, at any depth, is more than a host is known to load: installed `scan` reads only the top-level files, so the nested ones are extra coverage.
+Every Markdown file under `commands/` and `agents/`, at any depth, is more than a host is known to load: installed `scan` reads only the top-level files, so the nested ones are extra coverage.
+`status` is `scanned` only when at least one entry item was scanned or partly scanned; with a recognised layout and no entry item scanned it is `nothing-assessed`, even when supporting files were scanned, so an entry point padded past the size limit or made unreadable cannot buy a clean result.
+Findings from files that were scanned are reported whatever the status.
 
 What is counted but not judged: `declarations.command_hooks_present` is true when a recognised `hooks.json` declares at least one command hook (the command is never read as text or run; only prompt hooks are scanned), and `declarations.mcp_servers` counts the MCP server declarations in `.mcp.json` and `plugin.json` (servers are never started).
 `coverage.unsupported_declarations` counts what the command does not follow: the `commands`, `agents`, `skills`, `hooks` and `outputStyles` keys of a `plugin.json`, a string or array `mcpServers`, a hook of a type other than `prompt` or `command`, and a marketplace marker beside a recognised layout.
 A `plugin.json`, `.mcp.json` or `hooks.json` that is not the expected shape is counted `malformed`.
-`coverage.skipped_by_reason` also counts `link` (a symlink, never followed, even to a target inside the candidate), `special`, `too-large` (a file over 1,000,000 bytes), `too-many` (a directory with more than 10,000 entries), `too-deep` (a directory more than 12 levels below the root), `unreadable` and `budget` (a run budget spent during the walk).
+`coverage.skipped_by_reason` also counts `link` (a symlink, never followed, even to a target inside the candidate), `special`, `too-large` (an archive member over 1,000,000 bytes that was not written), `too-many` (a directory with more than 10,000 entries), `too-deep` (a directory more than 12 levels below the root), `unreadable` and `budget` (a run budget that stopped the walk).
+In `vet DIR`, an item over 1,000,000 bytes is not counted `too-large`: it is counted `unreadable` under `coverage.entry` or `coverage.supporting`.
+`coverage.other_files` counts what the walker saw and did not read: every regular file that is not Markdown in the directories it walks, and, in a plugin, each top-level entry of the plugin root it has no rule for (a directory counts once and is not descended into), such as `output-styles/`, a `README.md` at the plugin root, or, in a `codex-plugin`, `commands/` and `agents/`.
+None of them is assessed, and the report says so whenever the count is not 0.
 
 The trust boundary for `vet DIR`: symlinks in the directories above the given path are the owner's own and are followed; the last component of the path, and everything below it, is untrusted.
 The root is opened once, as given, and held; every listing and read walks from that handle one component at a time without following a link, and a symlinked last component is rejected as `not-a-directory`.
@@ -277,7 +284,10 @@ The budgets, across the whole run unless stated:
 | Fetch worker: deadline, reply | 120 seconds, 4,096 bytes |
 | Stages: age, count, total tree size, stale temp or trash | 7 days, 20, 500 MiB, 1 hour |
 
-When a run budget stops the walk, findings already made are kept, the items not reached are counted `not_scanned`, and the report's `coverage.partial` is true.
+Running out of the item or listing allowance stops the walk: no further items are enumerated, the stop is counted once as `budget` under `skipped_by_reason`, and `coverage.partial` is true, but every item already enumerated is still read.
+Only the byte allowance and the deadline stop reads: findings already made are kept, the items not reached are counted `not_scanned`, and `coverage.partial` is true.
+Entry items are read before supporting items, so the entry points are read first when the budget is short.
+An item whose scan reached no field (one oversized field with no break inside the inspection window) is counted `not_scanned`.
 
 `vet --url` is the only entry point that opens a network connection, and only to GitHub (`api.github.com` and `codeload.github.com`).
 No credentials are sent — the requests carry no `Authorization`, `Cookie` or `Referer` header — and the opener has no proxy or redirect handling, so only public repositories work.
@@ -291,18 +301,22 @@ The fetch has been verified only against a local stand-in for GitHub, not agains
 The archive is parsed and written by the command itself.
 Only regular files and directories are written, with exclusive creation and fixed modes; the archive's modes, owners and times are never applied, and every member must share one top-level wrapper directory, which is stripped.
 Links and special entries are not written and are counted, as is a regular file over 1,000,000 bytes, which `vet` could not scan anyway.
-An absolute path, an empty, `.` or `..` component, a duplicate member, a file where a directory already is or the reverse, two names that collide under case folding or Unicode normalisation, an extension record over 8,192 bytes or holding keys other than the ones git writes, and a stream that does not end cleanly all fail the fetch as `archive-malformed`.
+An absolute path, an empty, `.` or `..` component, a duplicate member, a file where a directory already is or the reverse, two names that collide under case folding or Unicode normalisation, a member name that holds a control character or a backslash or is not valid UTF-8, an extension record over 8,192 bytes or holding keys other than the ones git writes, and a stream that does not end cleanly all fail the fetch as `archive-malformed`.
 The commit in the report is the one GitHub reported.
 What was read is the source archive for that commit, which can differ from what a host installs: `export-ignore` and `export-subst` attributes change what the archive holds, Git LFS objects and submodules are not in it, and an installer may add files.
 
 The closed report is the same in both output modes: `mode` (`directory` or `url`), `status` (`scanned`, `nothing-assessed`, `layout-rejected` or `fetch-failed`), `layout`, `layout_error`, `candidate_id` (null when the fetch failed), `commit` (the 40-hex SHA the ref resolved to in `url` mode, or null), `fetch` (null for a directory candidate), `selftest` (one entry per entry point, as in `scan`, plus `vet`), `coverage`, `declarations`, `findings`, `voided` and `messages`.
-`coverage` counts entry and supporting items `scanned`, `partly_scanned`, `unreadable` and `not_scanned`, plus `skipped`, `skipped_by_reason`, `unsupported_declarations` and `partial`.
+`coverage` counts entry and supporting items `scanned`, `partly_scanned`, `unreadable` and `not_scanned`, plus `skipped`, `skipped_by_reason`, `unsupported_declarations`, `other_files` and `partial`.
+The message that no directives were flagged in the files scanned appears only when `status` is `scanned`, there are no findings, no self-test failed, `coverage.partial` is false, and no item of either role is unreadable, partly scanned or not scanned; files counted in `coverage.other_files` do not withhold it.
+When `status` is not `scanned`, a message says that no entry point of the candidate was assessed.
 Each finding carries its ID, `source`, `kind`, `role`, `surface`, `features` and `severity`; a name that is not a short plain identifier is replaced by its opaque source ID, and `messages` holds only fixed strings.
 No path, file body or remote text appears in the report.
 
-A candidate's stage is `candidates/<candidate-id>/` under the state directory, its ID derived from the directory's absolute path or from the owner, repository, commit and subpath, so a repeated `vet` reuses the stage and keeps its finding IDs.
+A candidate's stage is `candidates/<candidate-id>/` under the state directory, its ID derived from the directory's absolute path or from the owner, repository, commit and subpath, so a repeated `vet` uses the same stage and keeps its finding IDs.
 A directory candidate is not copied; the stage records its path.
-A URL stage keeps the unpacked tree and is immutable.
+A URL stage keeps the unpacked tree, and each successful fetch replaces it with the freshly extracted tree: a stage already on disk is never reused in place of a new fetch.
+Every run, of either kind, gives the stage a new generation, and a run's findings are kept only if the stage still has that run's generation when the scan ends; when a newer run or a removal has replaced it, the report says the evidence was not kept.
+The state directory is trusted as the owner's own: `vet` checks that it and `candidates/` are owned by the user and are not symlinks, but a process running as the same user can change what is staged there, as it can change any of the owner's files.
 Findings are recorded in the stage's own `findings.json`, apart from the installed event log: `vet` writes nothing to `events.jsonl` or the counters, and the installed `scan` is unaffected.
 `show FINDING_ID` serves a candidate finding too: it re-reads the file under the same confinement, checks its digest against the record, and prints the spans; when the stage is gone, the file changed, or the finding no longer reproduces, the evidence is reported unavailable and the exit is 4.
 `vet --forget CANDIDATE_ID` removes a stage; stages also expire by age, count and total size, and a temp or trash directory older than an hour is removed.

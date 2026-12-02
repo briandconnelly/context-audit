@@ -7,7 +7,7 @@ Versions follow [Semantic Versioning](https://semver.org/); before 1.0.0, a mino
 
 - **Vet before install.** `context-audit vet <dir>` scans a skill or plugin that no host has installed, and `context-audit vet --url https://github.com/OWNER/REPO` fetches a public GitHub repository at a pinned commit and scans it the same way; `--ref` and `--subpath` narrow the target. A result with no findings is not an installation clearance, and the report says so.
 - **Candidate evidence.** Candidate stages are kept apart from the installed event log, which `vet` never writes; `context-audit show` prints the evidence for a candidate finding, and `vet --forget` removes a stage.
-- **New exit status 6** for `vet`: no file of the candidate was assessed.
+- **New exit status 6** for `vet`: no entry point of the candidate was assessed and no high finding was made. A high finding from a supporting file still exits 1.
 
 ## 0.1.0 (2026-12-01)
 
